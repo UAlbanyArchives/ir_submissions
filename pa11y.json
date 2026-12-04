@@ -1,0 +1,7 @@
+{
+  "standard": "WCAG2AA",
+  "chromeLaunchConfig": {
+    "executablePath": "/usr/bin/chromium",
+    "args": ["--no-sandbox"]
+  }
+}

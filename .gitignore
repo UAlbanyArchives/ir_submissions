@@ -1,5 +1,7 @@
 .env
+test_data/
 submissions/
 __pycache__/
 
+old_etd_submissions
 etd_submissions

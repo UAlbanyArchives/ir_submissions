@@ -4,5 +4,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends pandoc \
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY main.py .
+COPY main.py config.py integrations.py mapper.py state_store.py accessibility_report_docx.py accessibility_report_summary.py ./
 CMD ["python", "-u", "main.py"]

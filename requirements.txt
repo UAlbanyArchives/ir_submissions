@@ -1,2 +1,5 @@
 requests
 pyyaml
+python-docx
+a11y-toolkit
+pytest

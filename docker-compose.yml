@@ -7,4 +7,4 @@ services:
     environment:
       OUTPUT_DIR: /data
     volumes:
-      - "./etd_submissions:/data"
+      - "${STORAGE_DIR}:/data"
