@@ -1,0 +1,13 @@
+Subject: Your repository submission has been approved
+
+Hello $submitter_name,
+
+Thank you for your submission. Your document has been approved. We have 
+attached your original document and the converted HTML and PDF files for 
+your review.
+
+Once your document is public, it will be displayed with both HTML and PDF
+options. If you notice any issues with the conversions, please let us know
+within 7 days by replying to this email.
+
+Thank you for helping us make your work accessible to a broad readership.

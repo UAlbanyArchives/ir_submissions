@@ -1,5 +1,6 @@
 requests
 pyyaml
+pycountry
 python-docx
 a11y-toolkit
 pytest

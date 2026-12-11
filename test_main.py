@@ -1,4 +1,7 @@
+import json
 import os
+import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -15,6 +18,7 @@ for k, v in {
     os.environ.setdefault(k, v)
 
 import main
+from accessibility_report_summary import create_summary
 from integrations import LibAnswersClient, NocoDBClient, PermanentHttpError, request_with_retry
 from mapper import STAFF_MANAGED_FIELDS, map_submitter_and_generated
 from state_store import SyncState, SyncStateStore
@@ -24,6 +28,306 @@ UPLOAD = (
     "6685038722716703962/some_document.docx"
 )
 EMPTY_NAME = {"first": "", "middle": "", "last": ""}
+
+
+@pytest.mark.parametrize(
+    "signal",
+    [
+        "img_no_alt", "lang_missing", "title_missing", "kbd_trap",
+        "no_headings", "object_no_name", "ctrl_name", "other_signal",
+    ],
+)
+def test_accessibility_summary_includes_finding_details(signal):
+    summary = create_summary({
+        "score": 72,
+        "findings": [{
+            "signal": signal,
+            "count": 3,
+            "issue": "Issue with <element>",
+            "remediation": 'Add an "accessible" name',
+            "examples": ["example <one>", "example & two"],
+            "paths": ["div > input"],
+        }],
+    })
+
+    assert "Score: 72/100" in summary
+    assert "Count: 3" in summary
+    assert "Issue with &lt;element&gt;" in summary
+    assert "Add an &quot;accessible&quot; name" in summary
+    assert "example &lt;one&gt;" in summary
+    assert "example &amp; two" in summary
+    assert "Example locations" not in summary
+    assert "div &gt; input" not in summary
+
+
+def test_accessibility_summary_omits_unmeasured_and_ignored_signals():
+    summary = create_summary({
+        "findings": [
+            {"signal": "no_bypass", "issue": "Bypass issue"},
+            {"signal": "multi_h1", "issue": "Multiple heading issue"},
+            {"signal": "heading_quality", "issue": "Heading quality issue"},
+            {"signal": "lang_missing", "issue": "Language issue", "remediation": "Add language"},
+        ],
+        "not_measured": [{"criterion": "Unmeasured criterion"}],
+    })
+
+    assert "Bypass issue" not in summary
+    assert "Multiple heading issue" not in summary
+    assert "Heading quality issue" not in summary
+    assert "bypass repeated content" not in summary
+    assert "Not measured" not in summary
+    assert "Unmeasured criterion" not in summary
+    assert "Language issue" in summary
+    assert "Count:" not in summary
+
+
+def test_accessibility_summary_with_only_ignored_findings():
+    summary = create_summary({"findings": [{"signal": "no_bypass"}]})
+
+    assert "Issues found" not in summary
+    assert "bypass" not in summary
+    assert "No automated accessibility issues were found" not in summary
+
+
+def test_accessibility_summary_preserves_zero_count():
+    summary = create_summary({
+        "findings": [{"signal": "other_signal", "issue": "Issue", "count": 0}],
+    })
+
+    assert "Count: 0" in summary
+
+
+def test_table_header_guidance_appears_in_summary_and_plain_text():
+    url = "https://accessibility.psu.edu/microsoftoffice/microsofttableheaders/"
+    summary = create_summary({
+        "findings": [{"signal": "table_no_th", "issue": "Missing headers", "count": 6,
+                      "remediation": "Mark headers with <th>."}],
+    })
+    assert f'href="{url}"' in summary
+    assert "Mark headers with &lt;th&gt;." in summary
+    assert url in main.summary_text(summary)
+
+
+def test_ticket_escapes_summary_markup_but_email_text_keeps_it_readable(monkeypatch, tmp_path):
+    summary = create_summary({"findings": [{
+        "signal": "table_no_th", "issue": "Elements <h1> and <th>.",
+    }]})
+    report = main.AccessibilityReport("report.json", 85, main.summary_text(summary), tmp_path / "report.docx", True)
+    monkeypatch.setattr(main, "_nocodb_client", mock.Mock())
+    ticket = main.ticket_details("99", {}, "3", [report])
+    assert "<h1>" not in ticket and "<th>" not in ticket
+    assert "&lt;h1&gt;" in ticket and "&lt;th&gt;" in ticket
+    assert "<h1>" in main.report_details([report])
+    assert "https://accessibility.psu.edu/microsoftoffice/microsofttableheaders/" in ticket
+
+
+def write_accessibility_audit(folder, name, score, findings):
+    audit = f"{name}.json"
+    summary = f"{name}_summary-report.html"
+    report = f"{name}-accessibility-report.docx"
+    (folder / audit).write_text(
+        json.dumps({"score": score, "findings": findings}), encoding="utf-8"
+    )
+    (folder / summary).write_text(
+        f"<h2>Score: {score}/100</h2><ul><li>Issue &amp; remediation</li></ul>",
+        encoding="utf-8",
+    )
+    (folder / report).write_bytes(b"full report")
+    return [audit, summary, report]
+
+
+@pytest.mark.parametrize(
+    "score,signal,failed",
+    [
+        (79.9, None, False),
+        (80, None, False),
+        (100, "img_no_alt", True),
+        (100, "lang_missing", True),
+        (100, "title_missing", True),
+        (100, "kbd_trap", True),
+        (100, "no_headings", True),
+        (100, "object_no_name", True),
+        (100, "ctrl_name", True),
+        (100, "another_accessibility_issue", True),
+        (100, "no_bypass", False),
+        (79, "no_bypass", False),
+        (0, "multi_h1", False),
+        (0, "heading_quality", False),
+        (100, "table_no_th", True),
+    ],
+)
+def test_accessibility_notification_uses_signals_not_score(tmp_path, score, signal, failed):
+    findings = [{"signal": signal}] if signal else []
+    generated = write_accessibility_audit(tmp_path, "document", score, findings)
+    reports = main.accessibility_reports(tmp_path, {"generated": generated})
+    assert len(reports) == 1
+    assert reports[0].failed is failed
+    assert reports[0].score == score
+
+
+@pytest.mark.parametrize(
+    "originals,missing",
+    [
+        ([], True),
+        (["document.pdf"], True),
+        (["document.pdf", "notes.docx"], False),
+        (["document.DOCX"], False),
+        (["document.tex"], False),
+        (["document.typ"], False),
+        (["document.md"], False),
+        (["document.docx.pdf"], True),
+    ],
+)
+def test_submission_requires_original_source_file(originals, missing):
+    assert main.missing_source_file({"originals": originals, "generated": ["generated.md"]}) is missing
+
+
+def test_accessibility_notification_rejects_missing_signal(tmp_path):
+    generated = write_accessibility_audit(tmp_path, "document", 100, [{"issue": "Missing signal"}])
+    with pytest.raises(ValueError, match="Invalid accessibility findings"):
+        main.accessibility_reports(tmp_path, {"generated": generated})
+
+
+def test_accessibility_notification_ignored_signals_do_not_mask_other_issues(tmp_path):
+    generated = write_accessibility_audit(
+        tmp_path, "document", 100, [
+            {"signal": "no_bypass"}, {"signal": "multi_h1"},
+            {"signal": "heading_quality"}, {"signal": "new_issue"},
+        ]
+    )
+    assert main.accessibility_reports(tmp_path, {"generated": generated})[0].failed
+
+
+@pytest.mark.parametrize("score", [None, "79", True, -1, 101])
+def test_accessibility_notification_ignores_invalid_scores(tmp_path, score, caplog):
+    generated = write_accessibility_audit(tmp_path, "document", score, [{"signal": "img_no_alt"}])
+    report = main.accessibility_reports(tmp_path, {"generated": generated})[0]
+    assert report.failed and report.score is None
+    assert "Invalid or missing accessibility score" in caplog.text
+    assert "Accessibility score: Not available" in main.report_details([report])
+
+
+def test_accessibility_notification_requires_complete_reports(tmp_path):
+    generated = write_accessibility_audit(tmp_path, "document", 75, [])
+    (tmp_path / "document-accessibility-report.docx").unlink()
+    with pytest.raises(RuntimeError, match="Incomplete accessibility reports"):
+        main.accessibility_reports(tmp_path, {"generated": generated})
+
+
+def test_accessibility_notification_email_uses_template_and_attaches_reports(monkeypatch, tmp_path):
+    generated = write_accessibility_audit(tmp_path, "one", 79, [])
+    generated += write_accessibility_audit(tmp_path, "two", 90, [])
+    reports = main.accessibility_reports(tmp_path, {"generated": generated})
+    smtp = mock.MagicMock()
+    monkeypatch.setattr(main.smtplib, "SMTP", lambda *args, **kwargs: smtp)
+
+    main.send_accessibility_notification(
+        "99", {"Email": "author@example.com", "Author Name": "Author"}, reports
+    )
+
+    message = smtp.__enter__.return_value.send_message.call_args.args[0]
+    assert message["To"] == "author@example.com"
+    body = message.get_body(preferencelist=("plain",)).get_content()
+    assert "https://albany.jotform.com/edit/99" in body
+    assert "Issue & remediation" in body
+    assert "Accessibility score: 79/100" in body
+    attachments = list(message.iter_attachments())
+    assert {attachment.get_filename() for attachment in attachments} == {
+        "one-accessibility-report.docx", "two-accessibility-report.docx"
+    }
+    assert all(attachment.get_payload(decode=True) == b"full report" for attachment in attachments)
+
+
+def test_table_header_guide_is_in_submitter_email(monkeypatch, tmp_path):
+    findings = [{"signal": "table_no_th", "issue": "Missing headers",
+                 "remediation": "Mark headers with <th>."}]
+    generated = write_accessibility_audit(tmp_path, "document", 100, findings)
+    (tmp_path / "document_summary-report.html").write_text(
+        create_summary({"score": 100, "findings": findings}), encoding="utf-8"
+    )
+    reports = main.accessibility_reports(tmp_path, {"generated": generated})
+    smtp = mock.MagicMock()
+    monkeypatch.setattr(main.smtplib, "SMTP", lambda *args, **kwargs: smtp)
+    main.send_accessibility_notification("99", {"Email": "author@example.com"}, reports)
+    message = smtp.__enter__.return_value.send_message.call_args.args[0]
+    body = message.get_body(preferencelist=("plain",)).get_content()
+    assert "https://accessibility.psu.edu/microsoftoffice/microsofttableheaders/" in body
+    assert "Mark headers with <th>." in body
+
+
+def test_approval_notification_includes_current_files_and_review_request(monkeypatch):
+    smtp = mock.MagicMock()
+    smtp.__enter__.return_value.send_message.return_value = {}
+    monkeypatch.setattr(main.smtplib, "SMTP", lambda *args, **kwargs: smtp)
+    attachments = {
+        "Original File": [{"name": "document.docx", "content": b"original"}],
+        "Display HTML": [{"name": "document.html", "content": b"html"}],
+        "PDF": [{"name": "document.pdf", "content": b"pdf"}],
+        "Staff File": [{"name": "private.txt", "content": b"private"}],
+    }
+
+    main.send_approval_notification("99", {"Email": "author@example.com", "Author Name": "Author"}, attachments)
+
+    message = smtp.__enter__.return_value.send_message.call_args.args[0]
+    assert message["To"] == "author@example.com"
+    body = message.get_body(preferencelist=("plain",)).get_content()
+    assert "approved" in body and "within 7 days" in body
+    assert "HTML and PDF" in body
+    sent = {part.get_filename(): part.get_payload(decode=True) for part in message.iter_attachments()}
+    assert sent == {"document.docx": b"original", "document.html": b"html", "document.pdf": b"pdf"}
+
+
+@pytest.mark.parametrize("missing", ["Original File", "Display HTML", "PDF"])
+def test_approval_notification_rejects_missing_attachments(monkeypatch, missing):
+    smtp = mock.MagicMock()
+    monkeypatch.setattr(main.smtplib, "SMTP", smtp)
+    attachments = {
+        "Original File": [{"name": "document.docx", "content": b"original"}],
+        "Display HTML": [{"name": "document.html", "content": b"html"}],
+        "PDF": [{"name": "document.pdf", "content": b"pdf"}],
+    }
+    attachments[missing] = []
+    with pytest.raises(RuntimeError, match="attachments are required"):
+        main.send_approval_notification("99", {"Email": "author@example.com"}, attachments)
+    smtp.assert_not_called()
+
+
+def test_approval_notification_rejects_smtp_refusal(monkeypatch):
+    smtp = mock.MagicMock()
+    smtp.__enter__.return_value.send_message.return_value = {"author@example.com": (550, b"rejected")}
+    monkeypatch.setattr(main.smtplib, "SMTP", lambda *args, **kwargs: smtp)
+    attachments = {
+        "Original File": [{"name": "document.docx", "content": b"original"}],
+        "Display HTML": [{"name": "document.html", "content": b"html"}],
+        "PDF": [{"name": "document.pdf", "content": b"pdf"}],
+    }
+    with pytest.raises(RuntimeError, match="refused"):
+        main.send_approval_notification("99", {"Email": "author@example.com"}, attachments)
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "Subject: Test\n\n$edit_url",
+        "Subject: Test\n\n$accessibility_summary",
+        "Subject: $edit_url\n\n$accessibility_summary",
+        "Subject: Test\n\n$$edit_url $accessibility_summary",
+        "Subject: \n\n$edit_url $accessibility_summary",
+    ],
+)
+def test_accessibility_notification_rejects_incomplete_templates(template):
+    with pytest.raises(ValueError):
+        main.render_notification_template(
+            template, {"edit_url": "link", "accessibility_summary": "summary"}
+        )
+
+
+def test_missing_source_template_requires_edit_link():
+    with pytest.raises(ValueError):
+        main.render_notification_template(
+            "Subject: Test\n\nPlease resubmit.", {"edit_url": "link"}, {"edit_url"}
+        )
+
 
 SUBMISSION = {
     "id": "6685038722716703962",
@@ -141,7 +445,147 @@ def test_fields_in_form_order(saved):
 def test_files_downloaded_and_converted(saved):
     assert saved.meta["files"] == ["some_document.docx", "x.md"]
     assert (saved.folder / "some_document.docx").read_bytes() == b"docx-bytes"
-    saved.convert.assert_called_once_with(saved.folder, "some_document.docx")
+    saved.convert.assert_called_once_with(saved.folder, "some_document.docx", set(), None)
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("English", "en"), ("Spanish", "es"), ("fr-CA", "fr-CA"),
+    ("Chinese", "zh"), ("unrecognized language", None), ("Please Select", None),
+    (None, None),
+])
+def test_submission_language_to_html_tag(value, expected):
+    assert main.language_tag(value) == expected
+
+
+def test_submission_language_after_upload_is_used_for_html(monkeypatch, tmp_path):
+    submission = dict(SUBMISSION)
+    submission["answers"] = dict(SUBMISSION["answers"])
+    submission["answers"]["91"] = {
+        "name": "language", "order": "50", "type": "control_dropdown", "answer": "English",
+    }
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main.requests, "get", lambda *args, **kwargs: SimpleNamespace(
+        content=b"docx", status_code=200, raise_for_status=lambda: None,
+    ))
+    convert = mock.Mock(return_value=[])
+    monkeypatch.setattr(main, "convert_docx", convert)
+    main.save_submission(submission)
+    convert.assert_called_once_with(tmp_path / submission["id"], "some_document.docx", set(), "en")
+
+
+def test_pandoc_html_gets_language_without_changing_markdown(tmp_path, monkeypatch):
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        if "--convert-to" in command:
+            output_dir = Path(command[command.index("--outdir") + 1])
+            (output_dir / "paper.pdf").write_bytes(b"%PDF-1.7\nresult")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(main.subprocess, "run", run)
+    monkeypatch.setattr(main, "check_accessibility", lambda folder, name: [])
+    main.convert_docx(tmp_path, "paper.docx", language="en")
+    markdown, html_command = commands[:2]
+    assert "--metadata" not in markdown
+    assert html_command[html_command.index("--metadata") + 1] == "lang=en"
+
+
+def test_convert_docx_creates_tagged_pdf_and_keeps_pandoc_outputs(tmp_path, monkeypatch):
+    (tmp_path / "paper.docx").write_bytes(b"docx")
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        if "--convert-to" in command:
+            output_dir = Path(command[command.index("--outdir") + 1])
+            (output_dir / "paper.pdf").write_bytes(b"%PDF-1.7\nresult")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(main.subprocess, "run", run)
+    monkeypatch.setattr(main, "check_accessibility", lambda folder, name: ["paper.json"])
+    result = main.convert_docx(tmp_path, "paper.docx")
+
+    assert result == ["paper.md", "paper.html", "paper.json", "paper.pdf"]
+    assert (tmp_path / "paper.pdf").read_bytes() == b"%PDF-1.7\nresult"
+    command, kwargs = calls[-1]
+    export = command[command.index("--convert-to") + 1]
+    prefix, filter_name, options = export.split(":", 2)
+    assert (prefix, filter_name) == ("pdf", "writer_pdf_Export")
+    assert json.loads(options) == {
+        "UseTaggedPDF": {"type": "boolean", "value": "true"},
+        "PDFUACompliance": {"type": "boolean", "value": "true"},
+    }
+    assert kwargs["timeout"] == 120
+
+
+@pytest.mark.parametrize("failure", ["timeout", "error", "unavailable", "missing", "invalid"])
+def test_pdf_conversion_failure_preserves_other_outputs(tmp_path, monkeypatch, caplog, failure):
+    def run(command, **kwargs):
+        if "--convert-to" in command:
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(command, 120)
+            if failure == "error":
+                raise subprocess.CalledProcessError(1, command, stderr="export failed")
+            if failure == "unavailable":
+                raise FileNotFoundError("soffice not found")
+            if failure == "invalid":
+                output_dir = Path(command[command.index("--outdir") + 1])
+                (output_dir / "paper.pdf").write_bytes(b"not a pdf")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(main.subprocess, "run", run)
+    monkeypatch.setattr(main, "check_accessibility", lambda folder, name: [])
+    result = main.convert_docx(tmp_path, "paper.docx")
+
+    assert result == ["paper.md", "paper.html"]
+    assert "PDF" in caplog.text
+    assert not (tmp_path / "paper.pdf").exists()
+
+
+def test_pdf_conversion_runs_when_pandoc_fails(tmp_path, monkeypatch):
+    def run(command, **kwargs):
+        if "--convert-to" not in command:
+            raise subprocess.CalledProcessError(1, command, stderr="pandoc failed")
+        output_dir = Path(command[command.index("--outdir") + 1])
+        (output_dir / "paper.pdf").write_bytes(b"%PDF-1.7\nresult")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(main.subprocess, "run", run)
+    assert main.convert_docx(tmp_path, "paper.docx") == ["paper.pdf"]
+
+
+def test_pdf_conversion_does_not_overwrite_uploaded_pdf(tmp_path, monkeypatch):
+    submission = dict(SUBMISSION)
+    submission["answers"] = dict(SUBMISSION["answers"])
+    submission["answers"]["33"] = dict(SUBMISSION["answers"]["33"], answer=[
+        UPLOAD, UPLOAD.replace("some_document.docx", "some_document.pdf"),
+    ])
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main.requests, "get", lambda url, **kwargs: SimpleNamespace(
+        content=b"original pdf" if url.endswith(".pdf") else b"docx",
+        status_code=200,
+        raise_for_status=lambda: None,
+    ))
+    monkeypatch.setattr(main, "check_accessibility", lambda folder, name: [])
+
+    def run(command, **kwargs):
+        if "--convert-to" in command:
+            output_dir = Path(command[command.index("--outdir") + 1])
+            (output_dir / "some_document.pdf").write_bytes(b"%PDF-1.7\ngenerated")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(main.subprocess, "run", run)
+    metadata = main.save_submission(submission)
+    folder = tmp_path / submission["id"]
+
+    assert (folder / "some_document.pdf").read_bytes() == b"original pdf"
+    generated_pdf = next(name for name in metadata["generated"] if name.endswith(".pdf"))
+    assert generated_pdf != "some_document.pdf"
+    assert (folder / generated_pdf).read_bytes() == b"%PDF-1.7\ngenerated"
+    updated = main.save_submission(submission)
+    assert generated_pdf in updated["generated"]
+    assert (folder / "some_document.pdf").read_bytes() == b"original pdf"
 
 
 class Response:
@@ -262,10 +706,11 @@ def test_send_ticket_reply_emails_queue(monkeypatch):
     assert "- Title: a -> b" in msg.get_content()
 
 
-def test_libanswers_update_skipped_when_path_unconfigured():
+def test_libanswers_update_fails_when_path_unconfigured():
     client = libanswers_client()
     client.session.request = mock.Mock()
-    client.update_ticket_details("123", "Updated")
+    with pytest.raises(RuntimeError, match="LIBANSWERS_TICKET_UPDATE_PATH"):
+        client.update_ticket_details("123", "Updated")
     client.session.request.assert_not_called()
 
 
@@ -289,6 +734,244 @@ def run_poll(monkeypatch, tmp_path, ticket_side_effect):
     return store, noco, la
 
 
+@pytest.mark.parametrize(
+    "score,findings",
+    [(79, [{"signal": "img_no_alt"}]), (100, [{"signal": "new_accessibility_issue"}])],
+)
+def test_accessibility_notification_retry_and_edited_submission(monkeypatch, tmp_path, score, findings):
+    submission_id = SUBMISSION["id"]
+    folder = tmp_path / submission_id
+    folder.mkdir()
+    generated = write_accessibility_audit(folder, "document", score, findings)
+    metadata = {
+        "id": submission_id,
+        "submitter": {"name": "Author", "email": "author@example.com"},
+        "fields": {"email": {"answer": "author@example.com"}},
+        "files": generated,
+        "generated": generated,
+        "originals": ["document.docx"],
+    }
+    sub = dict(SUBMISSION, updated_at="2026-10-23 10:00:00")
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main, "fetch_submissions", lambda: [sub])
+    monkeypatch.setattr(main, "save_submission", lambda _: metadata)
+    monkeypatch.setattr(main, "send_ticket_reply", mock.Mock())
+    store = SyncStateStore(str(tmp_path / "sync.sqlite3"))
+    noco, la = mock.Mock(), mock.Mock()
+    noco.find_by_submission_id.return_value = None
+    noco.create_record.return_value = "noco-1"
+    noco.record_url.return_value = "https://example.com/record"
+    la.create_ticket.return_value = "ticket-1"
+    la.update_ticket_details.side_effect = [RuntimeError("temporary failure"), None]
+    monkeypatch.setattr(main, "_sync_store", store)
+    monkeypatch.setattr(main, "_nocodb_client", noco)
+    monkeypatch.setattr(main, "_libanswers_client", la)
+    smtp = mock.MagicMock()
+    smtp.__enter__.return_value.send_message.side_effect = [OSError("SMTP unavailable"), None, None]
+    monkeypatch.setattr(main.smtplib, "SMTP", lambda *args, **kwargs: smtp)
+
+    main.poll()
+
+    assert store.get(submission_id).jotform_modified == ""
+    ticket_text = la.create_ticket.call_args.args[3]
+    assert f"Accessibility score: {score}/100" in ticket_text
+    assert "Issue &amp; remediation" in ticket_text
+    assert "was emailed" not in ticket_text
+    assert smtp.__enter__.return_value.send_message.call_count == 1
+    assert not store.has_step(submission_id, sub["updated_at"], "notification_sent")
+    la.update_ticket_details.assert_not_called()
+
+    main.poll()
+
+    assert store.get(submission_id).jotform_modified == ""
+    assert smtp.__enter__.return_value.send_message.call_count == 2
+
+    (folder / "document_summary-report.html").write_text(
+        "<p>Different regenerated summary</p>", encoding="utf-8"
+    )
+    noco.update_record.side_effect = [RuntimeError("status unavailable"), None]
+    main.poll()
+
+    assert store.get(submission_id).jotform_modified == ""
+    assert smtp.__enter__.return_value.send_message.call_count == 2
+    assert store.has_step(submission_id, sub["updated_at"], "notification_recorded")
+    main.poll()
+
+    assert store.get(submission_id).jotform_modified == sub["updated_at"]
+    assert smtp.__enter__.return_value.send_message.call_count == 2
+    assert la.update_ticket_details.call_count == 2
+    assert "was emailed" in la.update_ticket_details.call_args.args[1]
+    assert "Issue &amp; remediation" in la.update_ticket_details.call_args.args[1]
+    assert "Different regenerated summary" not in la.update_ticket_details.call_args.args[1]
+    noco.update_record.assert_any_call(
+        "noco-1", {"Status": "Auto responded to submitter"}
+    )
+    la.create_ticket.assert_called_once()
+
+    la.update_ticket_details.side_effect = None
+    noco.update_record.side_effect = None
+    sub["updated_at"] = "2026-10-24 10:00:00"
+    main.poll()
+    assert smtp.__enter__.return_value.send_message.call_count == 3
+    assert store.get(submission_id).jotform_modified == sub["updated_at"]
+    assert "was emailed" in la.update_ticket_details.call_args.args[1]
+
+
+def test_missing_source_notification_poll_and_retry(monkeypatch, tmp_path):
+    submission_id = SUBMISSION["id"]
+    folder = tmp_path / submission_id
+    folder.mkdir()
+    (folder / "document.pdf").write_bytes(b"pdf")
+    (folder / "generated.md").write_text("generated", encoding="utf-8")
+    metadata = {
+        "id": submission_id,
+        "submitter": {"name": "Author", "email": "author@example.com"},
+        "fields": {"email": {"answer": "author@example.com"}},
+        "files": ["document.pdf", "generated.md"],
+        "generated": ["generated.md"],
+        "originals": ["document.pdf"],
+    }
+    sub = dict(SUBMISSION, updated_at="2026-10-23 10:00:00")
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main, "fetch_submissions", lambda: [sub])
+    monkeypatch.setattr(main, "save_submission", lambda _: metadata)
+    monkeypatch.setattr(main, "send_ticket_reply", mock.Mock())
+    store = SyncStateStore(str(tmp_path / "sync.sqlite3"))
+    noco, la = mock.Mock(), mock.Mock()
+    noco.find_by_submission_id.return_value = None
+    noco.create_record.return_value = "noco-1"
+    noco.record_url.return_value = "https://example.com/record"
+    la.create_ticket.return_value = "ticket-1"
+    la.update_ticket_details.side_effect = [RuntimeError("temporary failure"), None]
+    monkeypatch.setattr(main, "_sync_store", store)
+    monkeypatch.setattr(main, "_nocodb_client", noco)
+    monkeypatch.setattr(main, "_libanswers_client", la)
+    smtp = mock.MagicMock()
+    monkeypatch.setattr(main.smtplib, "SMTP", lambda *args, **kwargs: smtp)
+
+    main.poll()
+
+    sent = smtp.__enter__.return_value.send_message
+    assert sent.call_count == 1
+    message = sent.call_args.args[0]
+    assert message["To"] == "author@example.com"
+    body = message.get_body(preferencelist=("plain",)).get_content()
+    assert all(ext in body for ext in (".docx", ".tex", ".typ", ".md"))
+    assert "https://albany.jotform.com/edit/" + submission_id in body
+    assert not list(message.iter_attachments())
+    assert store.get(submission_id).jotform_modified == ""
+    assert "missing source file" in la.update_ticket_details.call_args.args[1]
+    assert "Accessibility score" not in la.update_ticket_details.call_args.args[1]
+
+    main.poll()
+
+    assert sent.call_count == 1
+    assert store.get(submission_id).jotform_modified == sub["updated_at"]
+    noco.update_record.assert_any_call("noco-1", {"Status": "Auto responded to submitter"})
+
+    metadata["originals"] = ["document.TEX"]
+    sub["updated_at"] = "2026-10-24 10:00:00"
+    main.poll()
+    assert sent.call_count == 1
+    assert store.get(submission_id).jotform_modified == sub["updated_at"]
+
+
+def test_pending_notification_finishes_before_processing_new_edit(monkeypatch, tmp_path):
+    submission_id = SUBMISSION["id"]
+    old_modified = "2026-10-23 10:00:00"
+    new_modified = "2026-10-24 10:00:00"
+    folder = tmp_path / submission_id
+    folder.mkdir()
+    generated = write_accessibility_audit(folder, "document", 90, [])
+    metadata = {
+        "id": submission_id, "submitter": {"email": "author@example.com"},
+        "fields": {}, "files": generated, "generated": generated, "originals": ["document.docx"],
+    }
+    store = SyncStateStore(str(tmp_path / "sync.sqlite3"))
+    store.save_relationship(SyncState(
+        jotform_id=submission_id, libanswers_ticket_id="ticket-1",
+        nocodb_record_id="noco-1", local_directory=str(folder),
+    ))
+    store.prepare_notification(submission_id, old_modified, "ticket-1", "noco-1", "Original email details")
+    store.mark_step(submission_id, old_modified, "notification_sent")
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main, "fetch_submissions", lambda: [dict(SUBMISSION, updated_at=new_modified)])
+    monkeypatch.setattr(main, "save_submission", lambda _: metadata)
+    monkeypatch.setattr(main, "send_ticket_reply", mock.Mock())
+    send = mock.Mock()
+    monkeypatch.setattr(main, "send_accessibility_notification", send)
+    noco, la = mock.Mock(), mock.Mock()
+    noco.record_url.return_value = "https://example.com/record"
+    monkeypatch.setattr(main, "_sync_store", store)
+    monkeypatch.setattr(main, "_nocodb_client", noco)
+    monkeypatch.setattr(main, "_libanswers_client", la)
+
+    main.poll()
+
+    assert la.update_ticket_details.call_args_list[0].args == ("ticket-1", "Original email details")
+    assert "Accessibility score: 90/100" in la.update_ticket_details.call_args_list[1].args[1]
+    noco.update_record.assert_any_call("noco-1", {"Status": "Auto responded to submitter"})
+    assert store.get(submission_id).jotform_modified == new_modified
+    send.assert_not_called()
+
+
+def test_pending_notification_finishes_when_submission_not_in_poll(monkeypatch, tmp_path):
+    store = SyncStateStore(str(tmp_path / "sync.sqlite3"))
+    store.save_relationship(SyncState(
+        jotform_id="99", libanswers_ticket_id="ticket-1", nocodb_record_id="noco-1",
+    ))
+    store.prepare_notification("99", "2026-10-23", "ticket-1", "noco-1", "Notification details")
+    store.mark_step("99", "2026-10-23", "notification_sent")
+    noco, la = mock.Mock(), mock.Mock()
+    monkeypatch.setattr(main, "_sync_store", store)
+    monkeypatch.setattr(main, "_nocodb_client", noco)
+    monkeypatch.setattr(main, "_libanswers_client", la)
+    monkeypatch.setattr(main, "fetch_submissions", lambda: [])
+
+    main.poll()
+
+    la.update_ticket_details.assert_called_once_with("ticket-1", "Notification details")
+    noco.update_record.assert_called_once_with("noco-1", {"Status": "Auto responded to submitter"})
+    assert store.get("99").jotform_modified == "2026-10-23"
+    assert store.pending_notification_ids() == []
+
+
+def test_low_score_with_only_ignored_signals_is_added_to_ticket_without_email(monkeypatch, tmp_path):
+    submission_id = SUBMISSION["id"]
+    folder = tmp_path / submission_id
+    folder.mkdir()
+    generated = write_accessibility_audit(folder, "document", 20, [
+        {"signal": "no_bypass"}, {"signal": "multi_h1"}, {"signal": "heading_quality"},
+    ])
+    metadata = {
+        "id": submission_id,
+        "submitter": {"email": "author@example.com"},
+        "fields": {},
+        "files": generated,
+        "generated": generated,
+        "originals": ["document.docx"],
+    }
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main, "fetch_submissions", lambda: [SUBMISSION])
+    monkeypatch.setattr(main, "save_submission", lambda _: metadata)
+    send = mock.Mock()
+    monkeypatch.setattr(main, "send_accessibility_notification", send)
+    noco, la = mock.Mock(), mock.Mock()
+    noco.find_by_submission_id.return_value = None
+    noco.create_record.return_value = "noco-1"
+    noco.record_url.return_value = "https://example.com/record"
+    la.create_ticket.return_value = "ticket-1"
+    monkeypatch.setattr(main, "_sync_store", SyncStateStore(str(tmp_path / "sync.sqlite3")))
+    monkeypatch.setattr(main, "_nocodb_client", noco)
+    monkeypatch.setattr(main, "_libanswers_client", la)
+
+    main.poll()
+
+    assert "Accessibility score: 20/100" in la.create_ticket.call_args.args[3]
+    send.assert_not_called()
+    la.update_ticket_details.assert_not_called()
+
+
 def test_nocodb_record_kept_and_ticket_retried_when_ticket_fails(monkeypatch, tmp_path):
     store, noco, la = run_poll(monkeypatch, tmp_path, RuntimeError("404"))
     state = store.get(SUBMISSION["id"])
@@ -308,19 +991,50 @@ def test_nocodb_record_kept_and_ticket_retried_when_ticket_fails(monkeypatch, tm
 
 
 def test_attachment_files_group_by_field(tmp_path):
-    for n in ["a.docx", "a.html", "a.md", "a-accessibility-report.docx", "a_summary-report.html", "a.json"]:
+    for n in ["a.docx", "a.pdf", "original.pdf", "a.html", "a.md",
+              "a-accessibility-report.docx", "a_summary-report.html", "a.json"]:
         (tmp_path / n).write_text("x")
     meta = {
-        "originals": ["a.docx"],
-        "generated": ["a.html", "a.md", "a.json", "a-accessibility-report.docx", "a_summary-report.html"],
+        "originals": ["a.docx", "original.pdf"],
+        "generated": ["a.html", "a.md", "a.pdf", "missing.pdf", "a.json",
+                      "a-accessibility-report.docx", "a_summary-report.html"],
     }
     got = {k: [p.name for p in v] for k, v in main.attachment_files(tmp_path, meta).items()}
     assert got == {
-        "Original File": ["a.docx"],
+        "Original File": ["a.docx", "original.pdf"],
         "Display HTML": ["a.html"],
         "Markdown": ["a.md"],
+        "PDF": ["a.pdf"],
         "Accessibility report": ["a-accessibility-report.docx"],
     }
+
+
+def test_missing_generated_pdf_does_not_clear_existing_pdf_attachment(tmp_path):
+    (tmp_path / "original.pdf").write_bytes(b"original")
+    attachments = main.attachment_files(tmp_path, {
+        "originals": ["original.pdf"], "generated": ["missing.pdf"],
+    })
+    assert "PDF" not in attachments
+
+
+def test_poll_uploads_generated_pdf_to_pdf_field(monkeypatch, tmp_path):
+    store, noco, _ = run_poll(monkeypatch, tmp_path, "T-1")
+    monkeypatch.setattr(main, "send_ticket_reply", mock.Mock())
+
+    def convert(folder, name, reserved_pdf_names, language):
+        (folder / "some_document.pdf").write_bytes(b"%PDF-1.7\ngenerated")
+        return ["some_document.pdf"]
+
+    monkeypatch.setattr(main, "convert_docx", convert)
+    monkeypatch.setattr(main, "fetch_submissions", lambda: [
+        dict(SUBMISSION, updated_at="2026-10-24 10:00:00")
+    ])
+    main.poll()
+
+    noco.replace_attachments.assert_any_call(
+        "noco-1", "PDF", [tmp_path / SUBMISSION["id"] / "some_document.pdf"],
+    )
+    assert store.get(SUBMISSION["id"]).jotform_modified == "2026-10-24 10:00:00"
 
 
 def test_status_is_initial_for_new_and_updated_for_edits(monkeypatch, tmp_path):
@@ -328,10 +1042,55 @@ def test_status_is_initial_for_new_and_updated_for_edits(monkeypatch, tmp_path):
     assert noco.create_record.call_args.args[0]["Status"] == "Inital submission"
 
     monkeypatch.setattr(main, "send_ticket_reply", mock.Mock())
+    noco.table_id = "mjp62hh84y09xpa"
+    handoff = mock.Mock()
+    handoff.poll.return_value = 0
+    handoff.blocked_ids.return_value = set()
+    monkeypatch.setattr(main, "ApprovalHandoff", mock.Mock(return_value=handoff))
     edited = dict(SUBMISSION, updated_at="2026-10-24 10:00:00")
     monkeypatch.setattr(main, "fetch_submissions", lambda: [edited])
     main.poll()
     assert noco.update_record.call_args.args[1]["Status"] == "Updated submission"
+    assert noco.update_record.call_args.args[1]["Approved"] is False
+
+
+def test_poll_skips_submissions_with_an_in_progress_handoff(monkeypatch, tmp_path):
+    store = SyncStateStore(str(tmp_path / "s.sqlite3"))
+    noco = mock.Mock()
+    noco.table_id = "mjp62hh84y09xpa"
+    handoff = mock.Mock()
+    handoff.poll.return_value = 0
+    handoff.blocked_ids.return_value = {SUBMISSION["id"]}
+    monkeypatch.setattr(main, "ApprovalHandoff", mock.Mock(return_value=handoff))
+    monkeypatch.setattr(main, "_sync_store", store)
+    monkeypatch.setattr(main, "_nocodb_client", noco)
+    monkeypatch.setattr(main, "_libanswers_client", mock.Mock())
+    monkeypatch.setattr(main, "fetch_submissions", lambda: [SUBMISSION])
+    save = mock.Mock()
+    monkeypatch.setattr(main, "save_submission", save)
+
+    main.poll()
+
+    handoff.poll.assert_called_once_with(excluded_ids=set())
+    save.assert_not_called()
+
+
+def test_poll_counts_handoff_failures(monkeypatch, tmp_path, caplog):
+    store = SyncStateStore(str(tmp_path / "s.sqlite3"))
+    noco = mock.Mock()
+    noco.table_id = "mjp62hh84y09xpa"
+    handoff = mock.Mock()
+    handoff.poll.return_value = 1
+    handoff.blocked_ids.return_value = set()
+    monkeypatch.setattr(main, "ApprovalHandoff", mock.Mock(return_value=handoff))
+    monkeypatch.setattr(main, "_sync_store", store)
+    monkeypatch.setattr(main, "_nocodb_client", noco)
+    monkeypatch.setattr(main, "_libanswers_client", mock.Mock())
+    monkeypatch.setattr(main, "fetch_submissions", lambda: [])
+    with caplog.at_level("INFO", logger="ir_submissions"):
+        main.poll()
+    summary = next(record for record in caplog.records if record.message == "Poll cycle completed")
+    assert summary.failed == 1
 
 
 def test_ticket_not_attempted_when_nocodb_fails(monkeypatch, tmp_path):
@@ -374,7 +1133,6 @@ def test_dropdown_placeholder_clears_field(saved):
 
 def test_invalid_select_option_is_blanked_and_retried(monkeypatch):
     client = NocoDBClient("https://nocodb.example", "token", "base", "table", "v3")
-    client.drop_invalid_options = True
     body = (
         '{"message":"Invalid option(s) \\"Nope\\" provided for column \\"Program\\"",'
         '"error":"INVALID_VALUE_FOR_FIELD"}'
@@ -390,16 +1148,45 @@ def test_invalid_select_option_is_blanked_and_retried(monkeypatch):
     assert sent == [{"fields": {"Title": "T", "Program": None}}]
 
 
-def test_invalid_select_option_fails_when_dropping_disabled():
+def test_invalid_select_option_preserves_original_answer_on_disk(monkeypatch, tmp_path):
+    monkeypatch.setenv("NOCODB_DROP_INVALID_OPTIONS", "false")
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main, "convert_docx", mock.Mock(return_value=[]))
+    response = mock.Mock(content=b"docx")
+    monkeypatch.setattr(main, "retry_jotform_request", mock.Mock(return_value=response))
+    submission = dict(SUBMISSION)
+    submission["answers"] = dict(SUBMISSION["answers"])
+    submission["answers"]["91"] = {
+        "name": "program", "order": "6", "type": "control_dropdown",
+        "text": "Program", "answer": "Nope",
+    }
+    metadata = main.save_submission(submission)
+    fields = map_submitter_and_generated(metadata, metadata["files"])
     client = NocoDBClient("https://nocodb.example", "token", "base", "table", "v3")
-    client.drop_invalid_options = False
     body = (
         '{"message":"Invalid option(s) \\"Nope\\" provided for column \\"Program\\"",'
         '"error":"INVALID_VALUE_FOR_FIELD"}'
     )
+    client.session.request = mock.Mock(side_effect=[
+        Response(422, text=body), Response(200, {"records": [{"id": 5}]})
+    ])
+    assert client.create_record(fields) == "5"
+    assert client.session.request.call_args_list[1].kwargs["json"][0]["fields"]["Program"] is None
+    assert fields["Program"] == "Nope"
+    saved = yaml.safe_load((tmp_path / submission["id"] / "metadata.yml").read_text(encoding="utf-8"))
+    assert saved["fields"]["program"]["answer"] == "Nope"
+
+
+def test_automatic_notification_status_is_never_silently_cleared():
+    client = NocoDBClient("https://nocodb.example", "token", "base", "table", "v3")
+    body = (
+        '{"message":"Invalid option(s) \\"Auto responded to submitter\\" provided for column \\"Status\\"",'
+        '"error":"INVALID_VALUE_FOR_FIELD"}'
+    )
     client.session.request = mock.Mock(return_value=Response(422, text=body))
     with pytest.raises(PermanentHttpError):
-        client.create_record({"Program": "Nope"})
+        client.update_record("1", {"Status": "Auto responded to submitter"})
+    assert client.session.request.call_count == 1
 
 
 def test_libanswers_expired_token_is_refetched():

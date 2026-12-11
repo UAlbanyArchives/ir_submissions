@@ -3,6 +3,9 @@ import html
 import json
 from pathlib import Path
 
+IGNORED_SIGNALS = {"no_bypass", "multi_h1", "heading_quality"}
+TABLE_HEADER_GUIDE = "https://accessibility.psu.edu/microsoftoffice/microsofttableheaders/"
+
 
 def load_json(path):
     """Load JSON written as either UTF-8 or UTF-16."""
@@ -38,16 +41,16 @@ def finding_text(finding):
     if signal == "images_of_text" and count is not None:
         return f"{count} images may contain text and should be reviewed."
 
-    if signal == "no_bypass":
-        return "The document does not provide a way to bypass repeated content."
-
     return issue
 
 
 def create_summary(data):
     score = data.get("score", "Not available")
-    findings = data.get("findings", [])
-    not_measured = data.get("not_measured", [])
+    all_findings = data.get("findings", [])
+    findings = [
+        finding for finding in all_findings
+        if finding.get("signal") not in IGNORED_SIGNALS
+    ]
 
     parts = [
         f"<h2>Score: {html.escape(str(score))}/100</h2>"
@@ -59,24 +62,42 @@ def create_summary(data):
 
         for finding in findings:
             text = finding_text(finding)
-            parts.append(f"<li>{html.escape(text)}</li>")
+            parts.append(f"<li>{html.escape(text)}")
+            details = []
+
+            count = finding.get("count")
+            if count is not None:
+                details.append(f"<li>Count: {html.escape(str(count))}</li>")
+
+            issue = finding.get("issue")
+            if issue and issue != text:
+                details.append(f"<li>Issue: {html.escape(issue)}</li>")
+
+            remediation = finding.get("remediation")
+            if remediation:
+                details.append(f"<li>Remediation: {html.escape(remediation)}</li>")
+
+            if finding.get("signal") == "table_no_th":
+                details.append(
+                    f'<li><a href="{TABLE_HEADER_GUIDE}">How to mark table headers in Word</a></li>'
+                )
+
+            examples = finding.get("examples", [])
+            if examples:
+                details.append("<li>Examples<ul>")
+                for example in examples:
+                    details.append(f"<li>{html.escape(str(example))}</li>")
+                details.append("</ul></li>")
+
+            if details:
+                parts.extend(["<ul>", *details, "</ul>"])
+            parts.append("</li>")
 
         parts.append("</ul>")
+    elif all_findings:
+        parts.append("<p>No issues to report in this summary.</p>")
     else:
         parts.append("<p>No automated accessibility issues were found.</p>")
-
-    if not_measured:
-        parts.append("<h3>Not measured</h3>")
-        parts.append(
-            "<p>The automated check could not evaluate:</p>"
-        )
-        parts.append("<ul>")
-
-        for item in not_measured:
-            criterion = item.get("criterion", "Unspecified criterion")
-            parts.append(f"<li>{html.escape(criterion)}</li>")
-
-        parts.append("</ul>")
 
     return "\n".join(parts)
 

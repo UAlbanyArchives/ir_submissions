@@ -1,7 +1,7 @@
 # ir_submissions
 A polling service for pulling down IR submissions from Jotform.
 
-Every 5 minutes it checks Jotform, writes submissions and uploaded files to
+Every ~5 minutes it checks Jotform, writes submissions and uploaded files to
 `$STORAGE_DIR`, runs Pandoc conversions and a11y-toolkit accessibility audits, and synchronizes the result to
 LibAnswers and NocoDB.
 
@@ -32,6 +32,74 @@ retry without duplicating completed work.
 
 NocoDB submitter fields are mapped in `mapper.py`; staff-managed fields are
 excluded from synchronization updates.
+
+If NocoDB rejects a select option, the service logs the field and retries with
+that NocoDB value blank. The original Jotform answer remains in the submission's
+`metadata.yml` on disk. The automatic-response status is an exception: if
+NocoDB rejects it, synchronization fails and retries rather than clearing it.
+
+### Approved submissions
+
+The approval workflow is in `approved_handoff.py`. NocoDB and LibAnswers API
+clients are in `integrations.py`. For the configured source table, the service
+checks approved records before polling Jotform and transfers them to the
+approved table. Set these table IDs with `NOCODB_APPROVAL_SOURCE_TABLE_ID` and
+`NOCODB_METADATA_REVIEW_TABLE_ID`. `NOCODB_TABLE_ID` must match the approval
+source table. Both tables must be in the configured base and the workflow
+requires the v3 API.
+
+The destination receives matching fields except `Approved` and `Status`.
+Attachments, including staff-added replacements, are downloaded from NocoDB
+and uploaded independently, their SHA-256 hashes and counts are checked per
+field. NocoDB may add suffixes to destination filenames, thus the approval email
+uses the source filenames for the verified content. The package is
+copied and verified under `metadata_review`, then removed from the submission
+directory. Docker Compose persists `./metadata_review` separately from
+`STORAGE_DIR`; outside Compose, set `METADATA_REVIEW_DIR` if it is not the
+`metadata_review` sibling of `OUTPUT_DIR`.
+
+Before moving the package or deleting the source, the service emails the
+submitter that their document is approved. It attaches the current NocoDB
+originals, HTML, and PDF and asks them to report conversion issues within seven
+days. The email uses the verified destination attachments, not older local
+copies. If the submitter's email, an original, HTML, or PDF is missing, or
+sending fails, the handoff remains pending and is retried on later polls.
+
+The metadata-review record's creation timestamp is an approximate start
+for the seven-day period. The creation timestamp does not change if an updated
+email is sent during a retry. The service does not wait seven days before
+continuing the handoff. A crash or connection failure after acceptance but
+before the sent checkpoint could theorectically cause a duplicate email, but is
+unlikely in practice. Previously completed handoffs are not emailed retroactively.
+
+The service deletes the source NocoDB row by ID only after checking
+the destination and package. It then deletes the Jotform submission and closes
+the LibAnswers ticket. It checks Jotform's deletion response code and verifies
+ticket closure; a later retry also recognizes an already-deleted submission.
+A newer Jotform edit clears
+`Approved` and requires another review. The handoff checkpoints are stored in
+the same SQLite database as synchronization state, retain and back up that
+database along with both package directories. Polling processes sharing that
+database use a lock to avoid overlapping cycles.
+
+Approval polling starts automatically for the configured source table.
+
+The service logs failures and retries on later polls. It stops if a destination
+record or package already exists before the handoff, or if approval is revoked.
+If a creation response is lost, the service reuses the matching destination
+record on retry. If the outcome is uncertain and no matching record is found,
+manual reconciliation is needed to avoid creating a duplicate; check both
+tables and retain the SQLite checkpoints.
+
+Attachments are downloaded using the current URLs from NocoDB, not local
+copies. Redirects are allowed only to the configured NocoDB origin and
+`https://process.archives.albany.edu`; NocoDB credentials are sent only to
+the configured NocoDB origin. Downloads are checked for HTTP errors and
+incomplete transfers using available HTTP headers; a NocoDB-reported size is
+not required. Attachment failures leave the source record intact for retry.
+Source checks and deletion are not atomic: edits made after the last check may
+not be copied. Jotform and NocoDB also cannot be updated atomically; an edit
+can require manual recovery.
 
 ## API Connections
 
@@ -78,19 +146,76 @@ For each new or edited submission, local files are uploaded to NocoDB
 | Original File | Files uploaded to Jotform (`.docx`, `.tex`, etc.) |
 | Display HTML | Generated `.html` |
 | Markdown | Generated `.md` |
+| PDF | DOCX converted to tagged PDF with PDF/UA export enabled |
 | Accessibility report | `<name>-accessibility-report.docx` |
 | Accessibility summary | `<name>_summary-report.html` contents (rich text) |
+
+PDFs are exported directly from DOCX by LibreOffice. Tagged PDF and PDF/UA
+export options are enabled. If no PDF is generated, existing PDF attachments
+are left unchanged and may therefore be outdated.
 
 The HTML is audited with `a11ytoolkit audit`; the raw result is saved as
 `<name>.json` next to the files, and the docx and summary are built from it by
 `accessibility_report_docx.py` and `accessibility_report_summary.py`.
+The HTML summary omits unmeasured criteria, `no_bypass`, `multi_h1`,
+`heading_quality`, and example locations. It shows the issue, remediation,
+count, and examples when provided by the audit; table-header findings include
+a link to instructions for fixing headers in Word. The displayed score is the
+original toolkit score, which may still reflect omitted findings; the full DOCX
+report retains them.
+
+For HTML conversion, the submission's Language answer is mapped to a language
+tag and passed to Pandoc. Missing or unrecognized values are not guessed;
+unrecognized values are logged. Existing unchanged submissions are not
+automatically reconverted or re-audited when these settings change.
 
 New tickets include the author, email, document type, department, a NocoDB row
 link, and a submitter edit link (`JOTFORM_EDIT_URL_BASE`, default
 `https://albany.jotform.com/edit`).
 
+### Automatic accessibility response
+
+For new and edited submissions, the ticket includes the score and text of each
+generated accessibility summary. If an audit reports a signal other than
+`no_bypass`, `multi_h1`, or `heading_quality`, the service emails the
+submitter's Email field.
+The email includes the edit link and summaries and attaches all full
+accessibility reports for the submission. The score does not determine whether
+an email is sent. Automated checks are not a complete accessibility assessment.
+
+If none of the original uploaded files has a `.docx`, `.tex`, `.typ`, or `.md`
+extension (case-insensitive), a separate email asks the submitter to add one.
+Generated files do not count. This message includes the edit link but no
+accessibility report. These extensions satisfy the source-file requirement;
+currently only `.docx` uploads are converted and audited automatically.
+
+After the SMTP relay accepts the email, the service records the notification in
+LibAnswers and sets NocoDB Status to `Auto responded to submitter`. Add that
+exact option to the NocoDB Status field. Recording uses the LibAnswers ticket
+details update API, which **replaces ticket details and can overwrite staff
+edits**. Updates also replace ticket details with the latest summaries.
+SMTP acceptance is not proof of delivery.
+
+Edit [`templates/accessibility_notification.txt`](templates/accessibility_notification.txt)
+or [`templates/missing_source_notification.txt`](templates/missing_source_notification.txt)
+to change the email subjects and bodies. Keep the first line in the form
+`Subject: ...`, followed by a blank line. Available placeholders are
+`$submitter_name`, `$submission_id`, `$edit_url`, and `$accessibility_summary`.
+Both bodies must retain `$edit_url`; the accessibility email must also retain
+`$accessibility_summary`.
+Docker Compose mounts the templates directory read-only into the container, so
+changes on the host are used for subsequent emails.
+
+Notification progress is saved per submission version. If recording the ticket
+or status fails, the service retries without deliberately resending the email,
+including when a newer edit arrives. SMTP cannot guarantee exactly-once
+delivery: a crash or connection failure after relay acceptance but before the
+local sent checkpoint can lead to a duplicate on retry. Failed or missing
+audits cannot establish a passing score and are logged; accessibility responses
+use only generated reports.
+
 ## Tests
-Tests are in `test_main.py` and use `pytest`. Pandoc, a11ytoolkit, and network calls are mocked, and no environment variables are needed.
+Tests are in `test_main.py` and `test_approved_handoff.py` and use `pytest`. Pandoc, a11ytoolkit, and network calls are mocked, and no environment variables are needed.
 
 ```
 pip install -r requirements.txt

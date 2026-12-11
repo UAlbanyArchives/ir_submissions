@@ -1,0 +1,13 @@
+Subject: Source file needed for your repository submission
+
+Hello $submitter_name,
+
+Thank you for your submission. We did not receive a source document in one of
+the formats we can accept: .docx, .tex, .typ, or .md. A Word document (.docx)
+is the most common option.
+
+Please add a source document and resubmit using this link:
+
+$edit_url
+
+Thank you for your help.

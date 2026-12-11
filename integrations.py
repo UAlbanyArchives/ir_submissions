@@ -2,7 +2,6 @@ import base64
 import json
 import logging
 import mimetypes
-import os
 import re
 import time
 from pathlib import Path
@@ -179,11 +178,9 @@ class LibAnswersClient:
         append-note parameter, so callers send the complete refreshed text.
         """
         if not self.update_path:
-            log.warning(
-                "LibAnswers ticket update skipped: LIBANSWERS_TICKET_UPDATE_PATH is not configured",
-                extra={"ticket_id": ticket_id},
+            raise RuntimeError(
+                "LibAnswers ticket update requires LIBANSWERS_TICKET_UPDATE_PATH"
             )
-            return
         path = self.update_path.format(ticket_id=quote(self.ticket_numeric_id(ticket_id), safe=""))
         request_with_retry(
             "POST",
@@ -193,6 +190,34 @@ class LibAnswersClient:
             headers=self._headers(),
             data={"pdetails": details},
         )
+
+    def close_ticket(self, ticket_id: str) -> None:
+        numeric_id = quote(self.ticket_numeric_id(ticket_id), safe="")
+        view_url = f"{self.base_url}/api/1.1/ticket/{numeric_id}/view"
+
+        def closed() -> bool:
+            response = request_with_retry(
+                "GET", view_url, session=self.session, timeout=self.timeout,
+                headers=self._headers(), allow_redirects=False,
+            )
+            if not 200 <= response.status_code < 300:
+                raise RuntimeError(f"LibAnswers ticket view returned HTTP {response.status_code}")
+            data = response.json()
+            status = data.get("status", data) if isinstance(data, dict) else None
+            return isinstance(status, dict) and status.get("value") == 5
+
+        if not closed():
+            if not self.update_path:
+                raise RuntimeError("LibAnswers ticket update path is not configured")
+            path = self.update_path.format(ticket_id=numeric_id)
+            response = request_with_retry(
+                "POST", self.base_url + path, session=self.session, timeout=self.timeout,
+                headers=self._headers(), data={"status": "5"}, allow_redirects=False,
+            )
+            if not 200 <= response.status_code < 300:
+                raise RuntimeError(f"LibAnswers ticket update returned HTTP {response.status_code}")
+        if not closed():
+            raise RuntimeError("LibAnswers ticket closure could not be verified")
 
 
 class NocoDBClient:
@@ -211,8 +236,6 @@ class NocoDBClient:
         self.table_id = table_id
         self.api_version = api_version if api_version in ("v2", "v3") else "v2"
         self.timeout = timeout
-        # TEMPORARY: blank select values missing from NocoDB's option list instead of failing.
-        self.drop_invalid_options = os.environ.get("NOCODB_DROP_INVALID_OPTIONS", "true").lower() != "false"
         self.session = requests.Session()
         self._field_ids: Optional[Dict[str, str]] = None
 
@@ -262,11 +285,7 @@ class NocoDBClient:
         return str(record.get("Id") or record.get("id") or "")
     
     def _write(self, method: str, url: str, make_payload: Any, fields: Dict[str, Any]) -> requests.Response:
-        """Send a write; optionally blank fields whose select option NocoDB rejects.
-
-        TEMPORARY: remove the drop_invalid_options handling once the NocoDB option
-        lists are aligned with the Jotform dropdowns.
-        """
+        """Send a write, blanking rejected select options and logging the affected fields."""
         fields = dict(fields)
         for _ in range(len(fields) + 1):
             try:
@@ -280,7 +299,10 @@ class NocoDBClient:
                 )
             except PermanentHttpError as exc:
                 column = self._invalid_option_column(exc)
-                if not (self.drop_invalid_options and column in fields and fields[column] is not None):
+                if (
+                    not (column in fields and fields[column] is not None)
+                    or (column == "Status" and fields[column] == "Auto responded to submitter")
+                ):
                     raise
                 log.warning(
                     "NocoDB rejected value for select column %r; sending it empty instead",

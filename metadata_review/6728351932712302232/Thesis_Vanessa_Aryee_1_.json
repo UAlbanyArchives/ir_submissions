@@ -1,0 +1,166 @@
+{
+  "mode": "static",
+  "url": "/data/6728351932712302232/Thesis_Vanessa_Aryee_1_.html",
+  "source_sha256": "9ec814c6a027dbb5a566d74513424f71e55d308e4646ab608ad146ecfda4fc42",
+  "reading_level": {
+    "index": 24.7,
+    "level": "very difficult",
+    "scale": "flesch-reading-ease",
+    "words": 16344,
+    "sentences": 3800,
+    "note": "informational (3.1.5 is level AAA): reported, never scored"
+  },
+  "score": 82,
+  "score_note": "Weighted score: high \u221212, medium \u22126, low \u22122 from 100. It measures only what is automatable (\u22481/3 of WCAG): use it to track trends between releases, not as conformance (WCAG-EM-style sampling and scope; not a conformance evaluation). THIS static pass did NOT measure contrast (1.4.3), target size or the criteria in not_measured: a 100 here is not \"contrast is fine\" \u2014 run the rendered audit.",
+  "not_measured": [
+    {
+      "criterion": "1.3.2 Meaningful Sequence",
+      "reason": "Needs a rendered page: computed CSS and layout (browser pass)."
+    },
+    {
+      "criterion": "1.4.1 Use of Color",
+      "reason": "Needs a rendered page: computed CSS and layout (browser pass)."
+    },
+    {
+      "criterion": "1.4.10 Reflow",
+      "reason": "Needs a rendered page: computed CSS and layout (browser pass)."
+    },
+    {
+      "criterion": "1.4.11 Non-text Contrast",
+      "reason": "Needs a rendered page: computed CSS and layout (browser pass)."
+    },
+    {
+      "criterion": "1.4.12 Text Spacing",
+      "reason": "Needs a rendered page: computed CSS and layout (browser pass)."
+    },
+    {
+      "criterion": "1.4.13 Content on Hover or Focus",
+      "reason": "Needs a rendered page: computed CSS and layout (browser pass)."
+    },
+    {
+      "criterion": "1.4.3 Contrast (Minimum)",
+      "reason": "Needs a rendered page: computed CSS and layout (browser pass)."
+    },
+    {
+      "criterion": "2.1.2 No Keyboard Trap",
+      "reason": "Needs a rendered page: computed CSS and layout (browser pass)."
+    },
+    {
+      "criterion": "2.2.2 Pause, Stop, Hide",
+      "reason": "Needs a rendered page: computed CSS and layout (browser pass)."
+    },
+    {
+      "criterion": "2.4.11 Focus Not Obscured (Minimum) \u2014 NEW in WCAG 2.2",
+      "reason": "Needs a rendered page: computed CSS and layout (browser pass)."
+    },
+    {
+      "criterion": "2.4.7 Focus Visible",
+      "reason": "Needs a rendered page: computed CSS and layout (browser pass)."
+    },
+    {
+      "criterion": "2.5.8 Target Size (Minimum) \u2014 NEW in WCAG 2.2",
+      "reason": "Needs a rendered page: computed CSS and layout (browser pass)."
+    },
+    {
+      "criterion": "3.2.1 On Focus",
+      "reason": "Needs a rendered page: computed CSS and layout (browser pass)."
+    },
+    {
+      "criterion": "3.2.2 On Input",
+      "reason": "Needs a rendered page: computed CSS and layout (browser pass)."
+    },
+    {
+      "criterion": "3.3.1 Error Identification",
+      "reason": "Needs a rendered page: computed CSS and layout (browser pass)."
+    },
+    {
+      "criterion": "3.3.3 Error Suggestion",
+      "reason": "Needs a rendered page: computed CSS and layout (browser pass)."
+    },
+    {
+      "criterion": "4.1.3 Status Messages",
+      "reason": "Needs a rendered page: computed CSS and layout (browser pass)."
+    }
+  ],
+  "elements_scanned": 2336,
+  "summary": {
+    "high": 0,
+    "medium": 2,
+    "low": 3
+  },
+  "findings": [
+    {
+      "severity": "medium",
+      "criterion": "3.1.1 Language of Page",
+      "signal": "lang_missing",
+      "issue": "The <html> element does not declare lang.",
+      "remediation": "Add lang=\"en\" (the real language) to <html>: screen readers pick the synthetic voice from it.",
+      "paths": [
+        "html:nth-of-type(1)"
+      ]
+    },
+    {
+      "severity": "medium",
+      "criterion": "1.3.1 Info and Relationships",
+      "signal": "table_no_th",
+      "issue": "6 <table> with no <th> cells.",
+      "remediation": "Mark row/column headers with <th> (plus scope) so the reader can associate cells.",
+      "count": 6,
+      "paths": [
+        "html:nth-of-type(1)>body:nth-of-type(1)>table:nth-of-type(5)",
+        "html:nth-of-type(1)>body:nth-of-type(1)>table:nth-of-type(6)",
+        "html:nth-of-type(1)>body:nth-of-type(1)>table:nth-of-type(7)",
+        "html:nth-of-type(1)>body:nth-of-type(1)>table:nth-of-type(8)",
+        "html:nth-of-type(1)>body:nth-of-type(1)>table:nth-of-type(9)"
+      ]
+    },
+    {
+      "severity": "low",
+      "criterion": "2.4.1 Bypass Blocks",
+      "signal": "no_bypass",
+      "issue": "Neither <main>/role=\"main\" nor a skip link: no way to bypass repeated blocks.",
+      "remediation": "Add <main> (or role=\"main\") and a \"Skip to content\" link as the first focus stop."
+    },
+    {
+      "severity": "low",
+      "criterion": "1.3.1 Info and Relationships",
+      "signal": "multi_h1",
+      "issue": "10 <h1> on the page (recommended maximum: 1).",
+      "remediation": "Keep a single h1 (page title) and demote the rest one level.",
+      "count": 10
+    },
+    {
+      "severity": "low",
+      "criterion": "2.4.6 Headings and Labels (quality)",
+      "signal": "heading_quality",
+      "issue": "2 suspiciously generic or vague headings/labels: h1 \"Risk and Resilience Factors That Moderat\", h1 \"Risk\nand Resilience Factors That Moderat\". Review (2.4.6).",
+      "remediation": "Headings should describe their section: \"Q3 Report Results\", not \"Section 2\" or \"More info\" (2.4.6). Name things.",
+      "count": 2,
+      "examples": [
+        "h1 \"Risk and Resilience Factors That Moderat\"",
+        "h1 \"Risk\nand Resilience Factors That Moderat\""
+      ]
+    }
+  ],
+  "questions": [
+    {
+      "question_id": "9321b4d83013",
+      "rule": "c4a8a4",
+      "criterion": "2.4.2",
+      "signal": "title_descriptive",
+      "selector": "html:nth-of-type(1)",
+      "title": "Risk and Resilience Factors That Moderate the Impact of Economic Hardship on Emotion Dysregulation for Black Birthing Parents",
+      "h1": "Risk and Resilience Factors That Moderate the Impact of Economic Hardship on Emotion Dysregulation for Black Birthing Parents",
+      "question": "Page title \"Risk and Resilience Factors That Moderate the Impact of Economic Hardship on Emotion Dysregulation for Black Birthing Parents\": does it describe the topic or purpose of the page? First h1: \"Risk and Resilience Factors That Moderate the Impact of Economic Hardship on Emotion Dysregulation for Black Birthing Parents\" (2.4.2, ACT c4a8a4)."
+    }
+  ],
+  "limits": "Automation \u2248 one third of WCAG: this is an express filter, not a substitute for manual review (keyboard, screen reader, real contrast).",
+  "features": {
+    "table": 10
+  },
+  "accessibility_statement": {
+    "found": false,
+    "links": []
+  },
+  "accessibility_statement_note": "No visible link to an accessibility statement. Directive (EU) 2016/2102 (art. 7) and its national transpositions require it linked; reported as data for legal review, not a WCAG failure."
+}
