@@ -6,10 +6,7 @@ import math
 import mimetypes
 import os
 import re
-import shutil
 import smtplib
-import subprocess
-import tempfile
 import time
 from dataclasses import dataclass
 from email.message import EmailMessage
@@ -20,7 +17,6 @@ from typing import Optional
 from urllib.parse import unquote, urlparse
 
 import requests
-import nh3
 import pycountry
 import yaml
 
@@ -28,9 +24,9 @@ from config import Config
 from approved_handoff import ApprovalHandoff
 from integrations import LibAnswersClient, NocoDBClient, PermanentHttpError
 from mapper import map_submitter_and_generated
+from sandbox_client import run_conversion
 from state_store import SyncState, SyncStateStore, event
-from accessibility_report_docx import create_report
-from accessibility_report_summary import IGNORED_SIGNALS, create_summary
+from accessibility_report_summary import IGNORED_SIGNALS
 
 API_KEY = os.environ["JOTFORM_API_KEY"]
 FORM_ID = os.environ["JOTFORM_FORM_ID"]
@@ -183,30 +179,108 @@ def render_notification_template(
     return rendered_subject, Template(body).substitute(values)
 
 
+class _HtmlToText(HTMLParser):
+    """Turns an email HTML template into plain text, keeping $placeholders intact."""
+    BLOCKS = {"p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "table", "blockquote"}
+
+    def __init__(self):
+        super().__init__()
+        self.title, self.parts = "", []
+        self.in_title = self.in_head = False
+        self.link = None
+
+    def _break(self, count):
+        text = "".join(self.parts).rstrip(" ")
+        if text and not text.endswith("\n" * count):
+            self.parts = [text.rstrip("\n") + "\n" * count]
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "title":
+            self.in_title = True
+        elif tag == "head":
+            self.in_head = True
+        elif tag in self.BLOCKS:
+            self._break(2)
+        elif tag == "br":
+            self.parts.append("\n")
+        elif tag == "li":
+            self._break(1)
+            self.parts.append("- ")
+        elif tag == "a":
+            self.link = [dict(attrs).get("href"), len(self.parts)]
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self.in_title = False
+        elif tag == "head":
+            self.in_head = False
+        elif tag in self.BLOCKS:
+            self._break(2)
+        elif tag == "a" and self.link:
+            href, start = self.link
+            label = "".join(self.parts[start:]).strip()
+            if href and href != label and not href.startswith("#"):
+                self.parts.append(f" ({href})")
+            self.link = None
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.title += data
+        elif not self.in_head:
+            self.parts.append(re.sub(r"\s+", " ", data))
+
+
+def html_template_to_text_template(html_template):
+    """Build the 'Subject: ...' text template from the HTML one (single source of truth)."""
+    parser = _HtmlToText()
+    parser.feed(html_template)
+    body = re.sub(r"[ \t]*\n[ \t]*", "\n", "".join(parser.parts)).strip()
+    return f"Subject: {' '.join(parser.title.split())}\n\n{body}\n"
+
+
+def render_notification_email(template_path, values, required_placeholders=("edit_url", "accessibility_summary")):
+    """Return (subject, text body, html body) from one HTML template file."""
+    html_template = template_path.read_text(encoding="utf-8")
+    subject, body = render_notification_template(
+        html_template_to_text_template(html_template), values, required_placeholders
+    )
+    escaped = {
+        key: html.escape(str(value)).replace("\n", "<br>\n")
+        for key, value in values.items()
+    }
+    return subject, body, Template(html_template).substitute(escaped)
+
+
+def set_message_body(msg, body, html_body):
+    msg.set_content(body)
+    msg.add_alternative(html_body, subtype="html")
+
+
 def send_accessibility_notification(submission_id, fields, reports, missing_source=False):
     recipient = str(fields.get("Email") or "").strip()
     if not recipient:
         raise ValueError("Cannot send accessibility notification: submitter email is missing")
     template_name = (
-        "missing_source_notification.txt" if missing_source
-        else "accessibility_notification.txt"
+        "missing_source_notification.html" if missing_source
+        else "accessibility_notification.html"
     )
     template_path = Path(__file__).parent / "templates" / template_name
-    subject, body = render_notification_template(
-        template_path.read_text(encoding="utf-8"),
-        {
-            "submitter_name": fields.get("Author Name") or "submitter",
-            "submission_id": submission_id,
-            "edit_url": edit_submission_url(submission_id),
-            "accessibility_summary": report_details(reports),
-        },
+    values = {
+        "submitter_name": fields.get("Author Name") or "submitter",
+        "submission_id": submission_id,
+        "edit_url": edit_submission_url(submission_id),
+        "accessibility_summary": report_details(reports),
+    }
+    subject, body, html_body = render_notification_email(
+        template_path,
+        values,
         required_placeholders=("edit_url",) if missing_source else ("edit_url", "accessibility_summary"),
     )
     msg = EmailMessage()
     msg["From"] = MAIL_FROM
     msg["To"] = recipient
     msg["Subject"] = subject
-    msg.set_content(body)
+    set_message_body(msg, body, html_body)
     for report in (() if missing_source else reports):
         msg.add_attachment(
             report.attachment.read_bytes(),
@@ -230,17 +304,17 @@ def send_approval_notification(submission_id, fields, attachments):
     if not originals or not html_files or not pdf_files:
         raise RuntimeError("Cannot send approval notification: original, HTML, and PDF attachments are required")
 
-    template = (Path(__file__).parent / "templates" / "approval_notification.txt").read_text(encoding="utf-8")
-    subject, body = render_notification_template(
-        template, {"submitter_name": fields.get("Author Name") or "submitter",
-                   "submission_id": submission_id},
-        required_placeholders=(),
+    template_path = Path(__file__).parent / "templates" / "approval_notification.html"
+    values = {"submitter_name": fields.get("Author Name") or "submitter",
+              "submission_id": submission_id}
+    subject, body, html_body = render_notification_email(
+        template_path, values, required_placeholders=(),
     )
     msg = EmailMessage()
     msg["From"] = MAIL_FROM
     msg["To"] = recipient
     msg["Subject"] = subject
-    msg.set_content(body)
+    set_message_body(msg, body, html_body)
     for file in originals + html_files + pdf_files:
         content_type = mimetypes.guess_type(file["name"])[0] or "application/octet-stream"
         maintype, subtype = content_type.split("/", 1)
@@ -320,185 +394,13 @@ def language_tag(value):
     return "-".join([code, *parts[1:]])
 
 
-HTML_TAGS = {
-    "a", "abbr", "b", "blockquote", "br", "caption", "cite", "code", "col", "colgroup",
-    "dd", "del", "div", "dl", "dt", "em", "figcaption", "figure", "h1", "h2", "h3",
-    "h4", "h5", "h6", "header", "hr", "i", "img", "ins", "li", "mark", "ol", "p", "pre",
-    "q", "s", "section", "small", "span", "strong", "sub", "sup", "table", "tbody", "td",
-    "tfoot", "th", "thead", "tr", "u", "ul",
-    # MathML
-    "math", "mi", "mn", "mo", "ms", "mtext", "mrow", "mfrac", "msqrt", "mroot", "msub",
-    "msup", "msubsup", "munder", "mover", "munderover", "mtable", "mtr", "mtd", "mspace",
-    "mstyle", "mpadded", "menclose", "mphantom", "semantics", "annotation",
-}
-HTML_ATTRIBUTES = {
-    "*": {"id", "class", "lang", "dir", "title", "role", "aria-label"},
-    "a": {"href"},
-    "img": {"src", "alt", "width", "height"},
-    "td": {"colspan", "rowspan", "headers"},
-    "th": {"colspan", "rowspan", "headers", "scope"},
-    "ol": {"start", "type"},
-    "col": {"span"},
-    "colgroup": {"span"},
-    "math": {"display"},
-    "mi": {"mathvariant"},
-    "mo": {"stretchy", "fence", "separator", "form"},
-    "mstyle": {"displaystyle", "scriptlevel"},
-    "mtable": {"columnalign"},
-    "mfrac": {"linethickness"},
-    "annotation": {"encoding"},
-}
-HTML_LINK_SCHEMES = ("http:", "https:", "mailto:", "#")
-HTML_PAGE = (
-    '<!DOCTYPE html>\n<html{lang}>\n<head>\n<meta charset="utf-8">\n'
-    '<meta name="viewport" content="width=device-width, initial-scale=1.0">\n'
-    "<title>{title}</title>\n"
-    "<style>body{{max-width:40em;margin:0 auto;padding:1em;line-height:1.5}}"
-    "img{{max-width:100%}}table{{border-collapse:collapse}}"
-    "td,th{{border:1px solid #767676;padding:.25em .5em}}</style>\n"
-    "</head>\n<body>\n{body}\n</body>\n</html>\n"
-)
-
-
-def _allowed_html_attribute(tag, attribute, value):
-    """Allow only web links and embedded raster images; drop everything else."""
-    lowered = value.strip().lower()
-    if tag == "a" and attribute == "href":
-        return value if lowered.startswith(HTML_LINK_SCHEMES) else None
-    if tag == "img" and attribute == "src":
-        return value if re.match(r"data:image/(png|jpe?g|gif|webp);base64,", lowered) else None
-    return value
-
-
-def sanitize_html(document, language=None):
-    """Reduce converted HTML to a static academic-document subset.
-
-    Scripts, styles, forms, embedded objects, event handlers and unsafe URLs are
-    removed; the page shell is rebuilt so no source markup survives outside the body.
-    """
-    body = re.search(r"<body[^>]*>(.*)</body>", document, re.DOTALL | re.IGNORECASE)
-    title = re.search(r"<title[^>]*>(.*?)</title>", document, re.DOTALL | re.IGNORECASE)
-    clean = nh3.clean(
-        body.group(1) if body else document,
-        tags=HTML_TAGS,
-        attributes=HTML_ATTRIBUTES,
-        attribute_filter=_allowed_html_attribute,
-        url_schemes={"http", "https", "mailto", "data"},
-        link_rel="noopener noreferrer",
-        strip_comments=True,
-    )
-    return HTML_PAGE.format(
-        lang=f' lang="{html.escape(language, quote=True)}"' if language else "",
-        title=html.escape(html.unescape(title.group(1).strip())) if title else "",
-        body=clean,
-    )
-
-
 def convert_docx(folder, name, reserved_pdf_names=(), language=None):
-    """Make Markdown, HTML, and tagged PDF copies; return created filenames."""
-    created = []
-    html_out = Path(name).with_suffix(".html").name
-    md_out = Path(name).with_suffix(".md").name
-    for fmt, out in (("html", html_out), ("gfm-raw_html", md_out)):
-        try:
-            if fmt == "html":
-                cmd = [
-                    "pandoc", str(folder / name),
-                    "-f", "docx",
-                    "-t", "html",
-                    "-o", str(folder / out),
-                    "--standalone",
-                    "--embed-resources",
-                    "--mathml",
-                ]
-                if language:
-                    cmd.extend(["--metadata", f"lang={language}"])
-            else:
-                # Markdown is derived from the sanitized HTML so it cannot reintroduce
-                # active content; raw HTML is also disabled in the output.
-                cmd = [
-                    "pandoc", str(folder / html_out),
-                    "-f", "html",
-                    "-t", fmt,
-                    "-o", str(folder / out),
-                ]
-            subprocess.run(
-                cmd,
-                check=True, capture_output=True, text=True, timeout=120,
-            )
-            if fmt == "html":
-                path = folder / out
-                path.write_text(
-                    sanitize_html(path.read_text(encoding="utf-8"), language), encoding="utf-8"
-                )
-            created.append(out)
-            if fmt == "html":
-                created.extend(check_accessibility(folder, out))
-        except Exception as e:
-            log.warning("pandoc failed for %s -> %s: %s", name, out, getattr(e, "stderr", e))
-            if fmt == "html" and out not in created:
-                (folder / out).unlink(missing_ok=True)
-                break
-
-    stem = Path(name).stem
-    pdf_name = f"{stem}.pdf"
-    suffix = 0
-    while pdf_name.casefold() in reserved_pdf_names:
-        suffix += 1
-        suffix_text = f"-{suffix}" if suffix > 1 else ""
-        pdf_name = f"{stem}-converted{suffix_text}.pdf"
-    options = {
-        "UseTaggedPDF": {"type": "boolean", "value": "true"},
-        "PDFUACompliance": {"type": "boolean", "value": "true"},
-    }
-    try:
-        with tempfile.TemporaryDirectory(prefix=".pdf-conversion-", dir=folder) as temporary:
-            temp_path = Path(temporary).resolve()
-            profile = (temp_path / "profile").as_uri()
-            command = [
-                shutil.which("soffice") or "soffice",
-                f"-env:UserInstallation={profile}",
-                "--headless",
-                "--convert-to", f"pdf:writer_pdf_Export:{json.dumps(options)}",
-                "--outdir", str(temp_path),
-                str((folder / name).resolve()),
-            ]
-            subprocess.run(command, check=True, capture_output=True, text=True, timeout=120)
-            output = temp_path / f"{stem}.pdf"
-            with output.open("rb") as pdf:
-                if pdf.read(5) != b"%PDF-":
-                    raise ValueError("LibreOffice did not produce a valid PDF header")
-            output.replace(folder / pdf_name)
-        created.append(pdf_name)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        log.warning("LibreOffice PDF conversion failed for %s: %s", name, getattr(exc, "stderr", None) or exc)
-    return created
-
-
-def check_accessibility(folder, html_name):
-    """Audit an html file with a11y-toolkit and write its reports.
-
-    Writes <stem>.json (the audit), <stem>-accessibility-report.docx and
-    <stem>_summary-report.html; returns the names of the files created.
-    """
-    stem = Path(html_name).stem
-    result = subprocess.run(
-        ["a11ytoolkit", "audit", "--file", str((folder / html_name).resolve()), "--lang", "en"],
-        capture_output=True, text=True, encoding="utf-8", timeout=180,
+    """Convert in a sandboxed container via the host launcher; return created filenames."""
+    return run_conversion(
+        folder, name, reserved_pdf_names, language,
+        jobs_dir=os.environ.get("CONVERSION_JOBS_DIR", "/jobs"),
+        wait_seconds=int(os.environ.get("CONVERSION_WAIT_SECONDS", "900")),
     )
-    try:
-        data = json.loads(result.stdout)
-    except ValueError:
-        log.warning("a11y-toolkit failed for %s: %s", html_name, (result.stderr or result.stdout).strip()[:500])
-        return []
-    audit_name = f"{stem}.json"
-    docx_name = f"{stem}-accessibility-report.docx"
-    summary_name = f"{stem}_summary-report.html"
-    (folder / audit_name).write_text(json.dumps(data, indent=2), encoding="utf-8")
-    create_report(data, folder / docx_name)
-    (folder / summary_name).write_text(create_summary(data), encoding="utf-8")
-    log.info("Accessibility reports for %s written to %s", html_name, audit_name)
-    return [audit_name, docx_name, summary_name]
 
 
 def save_submission(sub):

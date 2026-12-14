@@ -7,7 +7,19 @@ services:
     environment:
       OUTPUT_DIR: /data
       METADATA_REVIEW_DIR: /metadata_review
+      CONVERSION_JOBS_DIR: /jobs
     volumes:
       - "${STORAGE_DIR}:/data"
       - "./metadata_review:/metadata_review"
       - "./templates:/app/templates:ro"
+      # Job queue shared with the host launcher (launcher.py). No Docker socket.
+      - "${JOBS_DIR:-./jobs}:/jobs"
+
+  # Build-only: `docker compose --profile build-only build converter`.
+  # launcher.py starts one ephemeral container per job from this image.
+  converter:
+    build:
+      context: .
+      dockerfile: Dockerfile.converter
+    image: ir-submissions-converter:latest
+    profiles: ["build-only"]

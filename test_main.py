@@ -18,6 +18,7 @@ for k, v in {
 }.items():
     os.environ.setdefault(k, v)
 
+import conversion
 import main
 from accessibility_report_summary import create_summary
 from integrations import LibAnswersClient, NocoDBClient, PermanentHttpError, request_with_retry
@@ -237,6 +238,35 @@ def test_accessibility_notification_email_uses_template_and_attaches_reports(mon
         "one-accessibility-report.docx", "two-accessibility-report.docx"
     }
     assert all(attachment.get_payload(decode=True) == b"full report" for attachment in attachments)
+
+
+def test_text_body_is_derived_from_html_template_and_html_is_escaped(monkeypatch, tmp_path):
+    text = main.html_template_to_text_template(
+        "<html><head><title>My  Subject</title></head><body>\n"
+        "<p>Hello $edit_url,\n   wrapped\n line.</p>\n"
+        '<p><a href="$edit_url">$edit_url</a> and <a href="http://x.org/a">a site</a></p>\n'
+        "<ul><li>one</li><li>two</li></ul><p>Line<br>break &amp; more</p>"
+        "</body></html>"
+    )
+    assert text == (
+        "Subject: My Subject\n\nHello $edit_url, wrapped line.\n\n"
+        "$edit_url and a site (http://x.org/a)\n\n- one\n- two\n\nLine\nbreak & more\n"
+    )
+
+    generated = write_accessibility_audit(tmp_path, "one", 79, [])
+    reports = main.accessibility_reports(tmp_path, {"generated": generated})
+    smtp = mock.MagicMock()
+    monkeypatch.setattr(main.smtplib, "SMTP", lambda *args, **kwargs: smtp)
+    main.send_accessibility_notification("99", {"Email": "a@example.com", "Author Name": "<b>X</b>"}, reports)
+    message = smtp.__enter__.return_value.send_message.call_args.args[0]
+    assert message["Subject"] == "Accessibility review of your repository submission"
+    plain = message.get_body(preferencelist=("plain",)).get_content()
+    assert "<" not in plain.replace("<b>X</b>", "") and "Hello <b>X</b>," in plain
+    assert "this link:\n\nhttps://albany.jotform.com/edit/99\n" in plain
+    html_body = message.get_body(preferencelist=("html",)).get_content()
+    assert 'href="https://albany.jotform.com/edit/99"' in html_body
+    assert "&lt;b&gt;X&lt;/b&gt;" in html_body and "<b>X</b>" not in html_body
+    assert "Accessibility score: 79/100" in html_body
 
 
 def test_table_header_guide_is_in_submitter_email(monkeypatch, tmp_path):
@@ -494,9 +524,9 @@ def test_pandoc_html_gets_language_without_changing_markdown(tmp_path, monkeypat
             (output_dir / "paper.pdf").write_bytes(b"%PDF-1.7\nresult")
         return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr(main.subprocess, "run", run)
-    monkeypatch.setattr(main, "check_accessibility", lambda folder, name: [])
-    main.convert_docx(tmp_path, "paper.docx", language="en")
+    monkeypatch.setattr(conversion.subprocess, "run", run)
+    monkeypatch.setattr(conversion, "check_accessibility", lambda folder, name: [])
+    conversion.convert_docx(tmp_path, "paper.docx", language="en")
     html_command, markdown = commands[:2]
     assert "--metadata" not in markdown
     assert html_command[html_command.index("--metadata") + 1] == "lang=en"
@@ -514,9 +544,9 @@ def test_convert_docx_creates_tagged_pdf_and_keeps_pandoc_outputs(tmp_path, monk
             (output_dir / "paper.pdf").write_bytes(b"%PDF-1.7\nresult")
         return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr(main.subprocess, "run", run)
-    monkeypatch.setattr(main, "check_accessibility", lambda folder, name: ["paper.json"])
-    result = main.convert_docx(tmp_path, "paper.docx")
+    monkeypatch.setattr(conversion.subprocess, "run", run)
+    monkeypatch.setattr(conversion, "check_accessibility", lambda folder, name: ["paper.json"])
+    result = conversion.convert_docx(tmp_path, "paper.docx")
 
     assert result == ["paper.html", "paper.json", "paper.md", "paper.pdf"]
     assert (tmp_path / "paper.pdf").read_bytes() == b"%PDF-1.7\nresult"
@@ -547,9 +577,9 @@ def test_pdf_conversion_failure_preserves_other_outputs(tmp_path, monkeypatch, c
                 (output_dir / "paper.pdf").write_bytes(b"not a pdf")
         return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr(main.subprocess, "run", run)
-    monkeypatch.setattr(main, "check_accessibility", lambda folder, name: [])
-    result = main.convert_docx(tmp_path, "paper.docx")
+    monkeypatch.setattr(conversion.subprocess, "run", run)
+    monkeypatch.setattr(conversion, "check_accessibility", lambda folder, name: [])
+    result = conversion.convert_docx(tmp_path, "paper.docx")
 
     assert result == ["paper.html", "paper.md"]
     assert "PDF" in caplog.text
@@ -564,11 +594,12 @@ def test_pdf_conversion_runs_when_pandoc_fails(tmp_path, monkeypatch):
         (output_dir / "paper.pdf").write_bytes(b"%PDF-1.7\nresult")
         return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr(main.subprocess, "run", run)
-    assert main.convert_docx(tmp_path, "paper.docx") == ["paper.pdf"]
+    monkeypatch.setattr(conversion.subprocess, "run", run)
+    assert conversion.convert_docx(tmp_path, "paper.docx") == ["paper.pdf"]
 
 
 def test_pdf_conversion_does_not_overwrite_uploaded_pdf(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "convert_docx", conversion.convert_docx)
     submission = dict(SUBMISSION)
     submission["answers"] = dict(SUBMISSION["answers"])
     submission["answers"]["33"] = dict(SUBMISSION["answers"]["33"], answer=[
@@ -580,7 +611,7 @@ def test_pdf_conversion_does_not_overwrite_uploaded_pdf(tmp_path, monkeypatch):
         status_code=200,
         raise_for_status=lambda: None,
     ))
-    monkeypatch.setattr(main, "check_accessibility", lambda folder, name: [])
+    monkeypatch.setattr(conversion, "check_accessibility", lambda folder, name: [])
 
     def run(command, **kwargs):
         if "--convert-to" in command:
@@ -588,7 +619,7 @@ def test_pdf_conversion_does_not_overwrite_uploaded_pdf(tmp_path, monkeypatch):
             (output_dir / "some_document.pdf").write_bytes(b"%PDF-1.7\ngenerated")
         return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr(main.subprocess, "run", run)
+    monkeypatch.setattr(conversion.subprocess, "run", run)
     metadata = main.save_submission(submission)
     folder = tmp_path / submission["id"]
 
@@ -1434,7 +1465,7 @@ def test_sanitize_html_keeps_academic_content_and_removes_active_content():
         '<math display="block"><mi>x</mi><mo>=</mo><mn>1</mn></math>'
         '<table><tr><td colspan="2">cell</td></tr></table></body></html>'
     )
-    result = main.sanitize_html(raw, "en")
+    result = conversion.sanitize_html(raw, "en")
 
     assert '<html lang="en">' in result and "<title>A &amp; B</title>" in result
     for forbidden in ("onload", "onclick", "onerror", "script", "alert", "iframe", "<form",

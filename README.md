@@ -2,13 +2,15 @@
 A polling service for pulling down IR submissions from Jotform.
 
 Every ~5 minutes it checks Jotform, writes submissions and uploaded files to
-`$STORAGE_DIR`, runs Pandoc conversions and a11y-toolkit accessibility audits, and synchronizes the result to
+`$STORAGE_DIR`, runs Pandoc/LibreOffice conversions and a11y-toolkit accessibility audits (each inside a
+sandboxed container, see below), and synchronizes the result to
 LibAnswers and NocoDB.
 
 ## Use
 1. Set the environment variables in an `.env` file. `.env.example` contains the
    supported names and safe placeholders.
-2. `docker compose up -d --build`
+2. Build the converter image and start the host launcher (see "Sandboxed conversion").
+3. `docker compose up -d --build`
 
 ## Configuration
 
@@ -212,15 +214,15 @@ details update API, which **replaces ticket details and can overwrite staff
 edits**. Updates also replace ticket details with the latest summaries.
 SMTP acceptance is not proof of delivery.
 
-Edit [`templates/accessibility_notification.txt`](templates/accessibility_notification.txt)
-or [`templates/missing_source_notification.txt`](templates/missing_source_notification.txt)
-to change the email subjects and bodies. Keep the first line in the form
-`Subject: ...`, followed by a blank line. Available placeholders are
-`$submitter_name`, `$submission_id`, `$edit_url`, and `$accessibility_summary`.
-Both bodies must retain `$edit_url`; the accessibility email must also retain
-`$accessibility_summary`.
-Docker Compose mounts the templates directory read-only into the container, so
-changes on the host are used for subsequent emails.
+Edit [`templates/accessibility_notification.html`](templates/accessibility_notification.html),
+[`templates/missing_source_notification.html`](templates/missing_source_notification.html),
+or [`templates/approval_notification.html`](templates/approval_notification.html)
+to change the emails. Available placeholders are `$submitter_name`, `$submission_id`,
+`$edit_url`, and `$accessibility_summary. Values are HTML-escaped in the HTML part, and
+newlines in values become `<br>`. The missing-source and accessibility bodies must retain
+`$edit_url`; the accessibility email must also retain `$accessibility_summary`. Docker
+Compose mounts the templates directory read-only into the container, so changes on the host
+are used for subsequent emails.
 
 Notification progress is saved per submission version. If recording the ticket
 or status fails, the service retries without deliberately resending the email,
@@ -229,6 +231,46 @@ delivery: a crash or connection failure after relay acceptance but before the
 local sent checkpoint can lead to a duplicate on retry. Failed or missing
 audits cannot establish a passing score and are logged; accessibility responses
 use only generated reports.
+
+## Sandboxed conversion
+DOCX conversion (Pandoc, LibreOffice, accessibility audit) never runs in the main app. The app writes a job
+to a filesystem queue (`$JOBS_DIR`, mounted at `/jobs`) and waits for the result. `launcher.py`, a stdlib-only
+process on the **Linux host**, is the only component that controls Docker. The app has no Docker socket.
+
+```
+$JOBS_DIR/incoming/<id>/{source,job.json}   written by the app
+$JOBS_DIR/results/<id>/{status.json,files/} written by the launcher
+```
+
+Setup:
+```
+docker compose --profile build-only build converter
+mkdir -p jobs/incoming jobs/results            # app (root) writes here; launcher user must read/write
+python3 launcher.py --jobs-dir "$PWD/jobs" --work-dir /var/lib/ir-converter
+```
+Run the launcher as an unprivileged user in the `docker` group (e.g. a systemd service with
+`Restart=always`). The jobs path must be a host path, since it is also used for bind mounts.
+Options: `--max-concurrent` (2), `--job-timeout` (240s), `--memory` (2g), `--cpus` (1.5), `--pids` (256),
+`--tmp-mib`, `--work-mib`, `--max-output-*`, `--image`, `--uid/--gid`.
+
+Each job runs in a fresh container with `--network none`, a non-root user, read-only root filesystem, all
+capabilities dropped, `no-new-privileges`, Docker's default seccomp profile, no secrets or application
+state, a read-only input mount, a separate output mount, size-limited `noexec` tmpfs storage, and CPU, memory,
+PID, file-size and time limits. The container is killed and removed on completion or timeout; labelled
+leftovers are removed at launcher start. Job metadata can only carry the document name, language and reserved
+PDF names; the image, command, mounts and security options are fixed by the launcher.
+
+Inputs are validated by the launcher and again in the container, with limits enforced on streamed bytes, not
+ZIP headers: file size, total/member uncompressed size, member count and compression ratio
+(`DOCX_MAX_FILE_BYTES`, `DOCX_MAX_UNCOMPRESSED_BYTES`, `DOCX_MAX_MEMBER_BYTES`, `DOCX_MAX_MEMBERS`,
+`DOCX_MAX_COMPRESSION_RATIO`). Encrypted, malformed, macro-enabled, ActiveX/embedded-object and
+external-relationship documents are rejected. Pandoc runs with `--sandbox`; LibreOffice runs with macros
+disabled and links not updated. Source files are never modified.
+
+If the launcher is down or Docker is unavailable, the app raises and the submission is retried on the next poll
+as before; rejected or failed conversions are logged and skipped as before. App settings: `CONVERSION_JOBS_DIR`
+(`/jobs`) and `CONVERSION_WAIT_SECONDS` (900). Only `.docx` is supported; the job `format` field is the
+extension point for `.tex`.
 
 ## Tests
 Tests are in `test_main.py` and `test_approved_handoff.py` and use `pytest`. Pandoc, a11ytoolkit, and network calls are mocked, and no environment variables are needed.
