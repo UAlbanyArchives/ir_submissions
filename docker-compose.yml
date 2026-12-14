@@ -12,8 +12,35 @@ services:
       - "${STORAGE_DIR}:/data"
       - "./metadata_review:/metadata_review"
       - "./templates:/app/templates:ro"
-      # Job queue shared with the host launcher (launcher.py). No Docker socket.
+      # Job queue shared with the launcher service. No Docker socket.
       - "${JOBS_DIR:-./jobs}:/jobs"
+    depends_on:
+      - launcher
+
+  # The only service with Docker socket access. It has no env_file/credentials and no network;
+  # it starts one ephemeral, locked-down container per job from the converter image.
+  launcher:
+    build:
+      context: .
+      dockerfile: Dockerfile.launcher
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Same path inside and outside the container: the Docker daemon resolves the bind-mount
+    # sources of conversion containers (<work dir>/<job>/{input,output}) on the Docker host.
+    command: ["--jobs-dir", "/jobs", "--work-dir", "${LAUNCHER_WORK_DIR:-/var/lib/ir-converter}"]
+    volumes:
+      - "${JOBS_DIR:-./jobs}:/jobs"
+      - "${LAUNCHER_WORK_DIR:-/var/lib/ir-converter}:${LAUNCHER_WORK_DIR:-/var/lib/ir-converter}"
+      - "/var/run/docker.sock:/var/run/docker.sock"
 
   # Build-only: `docker compose --profile build-only build converter`.
   # launcher.py starts one ephemeral container per job from this image.

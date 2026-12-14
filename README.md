@@ -9,8 +9,8 @@ LibAnswers and NocoDB.
 ## Use
 1. Set the environment variables in an `.env` file. `.env.example` contains the
    supported names and safe placeholders.
-2. Build the converter image and start the host launcher (see "Sandboxed conversion").
-3. `docker compose up -d --build`
+2. Build the converter image: `docker compose --profile build-only build converter`.
+3. `docker compose up -d --build` (starts the app and the conversion launcher).
 
 ## Configuration
 
@@ -235,24 +235,26 @@ use only generated reports.
 ## Sandboxed conversion
 DOCX conversion (Pandoc, LibreOffice, accessibility audit) never runs in the main app. The app writes a job
 to a filesystem queue (`$JOBS_DIR`, mounted at `/jobs`) and waits for the result. `launcher.py`, a stdlib-only
-process on the **Linux host**, is the only component that controls Docker. The app has no Docker socket.
+process run by the `launcher` Compose service, is the only component with the Docker socket. The app and the
+conversion containers have none, and the launcher gets no `.env`/API credentials, no network, a read-only root
+filesystem and only the capabilities it needs. Note that Docker socket access is root-equivalent on the host,
+so its important tokeep the launcher image minimal. Its logs go to stdout/stderr (`docker compose logs launcher`),
+rotated at 10 MB x 3 files, and it uses `restart: unless-stopped`.
 
 ```
 $JOBS_DIR/incoming/<id>/{source,job.json}   written by the app
 $JOBS_DIR/results/<id>/{status.json,files/} written by the launcher
 ```
 
-Setup:
-```
-docker compose --profile build-only build converter
-mkdir -p jobs/incoming jobs/results            # app (root) writes here; launcher user must read/write
-python3 launcher.py --jobs-dir "$PWD/jobs" --work-dir /var/lib/ir-converter
-```
-Run the launcher as an unprivileged user in the `docker` group (e.g. a systemd service with
-`Restart=always`). The jobs path must be a host path, since it is also used for bind mounts.
-Options: `--max-concurrent` (2), `--job-timeout` (240s), `--memory` (2g), `--cpus` (1.5), `--pids` (256),
-`--tmp-mib`, `--work-mib`, `--max-output-*`, `--a11y-max-html` (largest HTML the accessibility audit
-accepts; a11y-toolkit's own limit is 3 MB, the default here is 10,000,000 characters), `--image`, `--uid/--gid`.
+Setup: `docker compose --profile build-only build converter`, then `docker compose up -d --build`.
+
+The launcher's work directory (`LAUNCHER_WORK_DIR`, default `/var/lib/ir-converter`) is mounted at the same
+path inside and outside the launcher container. This is required: the Docker daemon resolves the bind-mount
+sources of the conversion containers on the Docker host, so the path must exist there. On Docker Desktop it
+lives inside the Docker VM. Launcher options (`--max-concurrent` (2), `--job-timeout` (240s), `--memory` (2g),
+`--cpus` (1.5), `--pids` (256), `--tmp-mib`, `--work-mib`, `--max-output-*`, `--a11y-max-html` (largest HTML
+the accessibility audit accepts; a11y-toolkit's own limit is 3 MB, the default here is 10,000,000 characters),
+`--image`, `--uid/--gid`) can be set by extending the `command` of the `launcher` service.
 
 Each job runs in a fresh container with `--network none`, a non-root user, read-only root filesystem, all
 capabilities dropped, `no-new-privileges`, Docker's default seccomp profile, no secrets or application
@@ -268,7 +270,7 @@ ZIP headers: file size, total/member uncompressed size, member count and compres
 external-relationship documents are rejected. Pandoc runs with `--sandbox`; LibreOffice runs with macros
 disabled and links not updated. Source files are never modified.
 
-If the launcher is down or Docker is unavailable, the app raises and the submission is retried on the next poll
+If the launcher is down or Docker is unavailable, the app raises (after the launcher heartbeat goes stale) and the submission is retried on the next poll
 as before; rejected or failed conversions are logged and skipped as before. App settings: `CONVERSION_JOBS_DIR`
 (`/jobs`) and `CONVERSION_WAIT_SECONDS` (900). Only `.docx` is supported; the job `format` field is the
 extension point for `.tex`.
