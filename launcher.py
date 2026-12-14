@@ -128,6 +128,7 @@ def docker_command(job_id, input_dir, output_dir, config):
         "--env", f"DOCX_MAX_COMPRESSION_RATIO={config.limits.max_ratio}",
         "--env", f"IR_MAX_OUTPUT_BYTES={config.max_output_bytes}",
         "--env", f"IR_MAX_OUTPUT_FILES={config.max_output_files}",
+        "--env", f"A11Y_MAX_HTML_BYTES={config.a11y_max_html}",
         config.image,
     ]
     return command
@@ -303,6 +304,13 @@ class Launcher:
                         found.append((entry.lstat().st_mtime, entry.name))
         return [job_id for _, job_id in sorted(found)]
 
+    def heartbeat(self):
+        """Lets the app see that a launcher is running; the app never waits on a dead queue."""
+        try:
+            (self.config.jobs_dir / "launcher.heartbeat").write_text(str(time.time()))
+        except OSError:
+            log.warning("Could not write launcher heartbeat")
+
     def run(self):
         last_prune = 0
         self.startup_cleanup()
@@ -321,6 +329,7 @@ class Launcher:
                         self.active.add(job_id)
                     future = pool.submit(process_job, job_id, self.config)
                     future.add_done_callback(lambda _f, j=job_id: self.finished(j))
+                self.heartbeat()
                 self.stop.wait(self.config.poll_interval)
 
 
@@ -341,6 +350,8 @@ def parse_args(argv=None):
     parser.add_argument("--max-output-bytes", type=int, default=200 * 1024 * 1024)
     parser.add_argument("--max-output-file-bytes", type=int, default=100 * 1024 * 1024)
     parser.add_argument("--max-output-files", type=int, default=50)
+    parser.add_argument("--a11y-max-html", type=int, default=10_000_000,
+                        help="Largest HTML file (characters) the accessibility audit accepts")
     parser.add_argument("--retention", type=int, default=3600,
                         help="Seconds before unclaimed jobs and old results are removed")
     parser.add_argument("--poll-interval", type=float, default=1.0)

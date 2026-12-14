@@ -317,6 +317,7 @@ def test_client_unavailable_and_wait_timeout_raise(tmp_path, folder, monkeypatch
     with pytest.raises(sandbox_client.ConversionUnavailable):
         sandbox_client.run_conversion(folder, "paper.docx", jobs_dir=tmp_path / "jobs")
     monkeypatch.undo()
+    monkeypatch.setattr(sandbox_client, "_launcher_alive", lambda jobs_dir: True)
     with pytest.raises(sandbox_client.ConversionUnavailable):
         sandbox_client.run_conversion(folder, "paper.docx", jobs_dir=tmp_path / "jobs2",
                                       wait_seconds=0, poll_interval=0.01)
@@ -329,6 +330,21 @@ def test_client_rejects_unsafe_output_names(tmp_path, folder, monkeypatch):
     with pytest.raises(sandbox_client.ConversionUnavailable):
         sandbox_client.run_conversion(folder, "paper.docx", jobs_dir=tmp_path / "jobs")
     assert not (folder.parent / "evil").exists()
+
+
+@pytest.fixture(autouse=True)
+def launcher_running(monkeypatch):
+    monkeypatch.setattr(sandbox_client, "_launcher_alive", lambda jobs_dir: True)
+
+
+def test_client_fails_fast_without_launcher_heartbeat(tmp_path, folder, monkeypatch):
+    monkeypatch.undo()
+    jobs = tmp_path / "jobs"
+    jobs.mkdir()
+    with pytest.raises(sandbox_client.ConversionUnavailable, match="not running"):
+        sandbox_client.run_conversion(folder, "paper.docx", jobs_dir=jobs, wait_seconds=60)
+    (jobs / "launcher.heartbeat").write_text("1")
+    assert sandbox_client._launcher_alive(jobs)
 
 
 def test_client_requires_regular_source(tmp_path, folder):

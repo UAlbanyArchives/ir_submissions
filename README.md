@@ -251,7 +251,8 @@ python3 launcher.py --jobs-dir "$PWD/jobs" --work-dir /var/lib/ir-converter
 Run the launcher as an unprivileged user in the `docker` group (e.g. a systemd service with
 `Restart=always`). The jobs path must be a host path, since it is also used for bind mounts.
 Options: `--max-concurrent` (2), `--job-timeout` (240s), `--memory` (2g), `--cpus` (1.5), `--pids` (256),
-`--tmp-mib`, `--work-mib`, `--max-output-*`, `--image`, `--uid/--gid`.
+`--tmp-mib`, `--work-mib`, `--max-output-*`, `--a11y-max-html` (largest HTML the accessibility audit
+accepts; a11y-toolkit's own limit is 3 MB, the default here is 10,000,000 characters), `--image`, `--uid/--gid`.
 
 Each job runs in a fresh container with `--network none`, a non-root user, read-only root filesystem, all
 capabilities dropped, `no-new-privileges`, Docker's default seccomp profile, no secrets or application

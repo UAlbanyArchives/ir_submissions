@@ -65,17 +65,20 @@ class AccessibilityReport:
     summary: str
     attachment: Path
     failed: bool
-
+    summary_html: str = ""
 
 class SummaryTextParser(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts = []
         self.link = None
+        self.depth = 0
 
     def handle_starttag(self, tag, attrs):
-        if tag == "li":
-            self.parts.append("\n- ")
+        if tag == "ul":
+            self.depth += 1
+        elif tag == "li":
+            self.parts.append("\n" + "  " * max(self.depth - 1, 0) + "- ")
         elif tag in ("p", "h2", "h3", "br"):
             self.parts.append("\n")
         elif tag == "a":
@@ -85,6 +88,8 @@ class SummaryTextParser(HTMLParser):
         if tag == "a" and self.link:
             self.parts.append(f" ({self.link})")
             self.link = None
+        if tag == "ul":
+            self.depth = max(self.depth - 1, 0)
         if tag in ("li", "p", "h2", "h3"):
             self.parts.append("\n")
 
@@ -92,7 +97,8 @@ class SummaryTextParser(HTMLParser):
         self.parts.append(data)
 
     def text(self):
-        return "\n".join(line.strip() for line in "".join(self.parts).splitlines() if line.strip())
+        # Keep leading indentation so nested bullets stay nested.
+        return "\n".join(line.rstrip() for line in "".join(self.parts).splitlines() if line.strip())
 
 
 def summary_text(summary_html):
@@ -145,8 +151,21 @@ def accessibility_reports(folder, metadata):
         if not summary.strip() or not attachment.is_file():
             raise RuntimeError(f"Incomplete accessibility reports for {name}")
         failed = any(item["signal"] not in IGNORED_SIGNALS for item in findings)
-        reports.append(AccessibilityReport(name, score, summary_text(summary), attachment, failed))
+        reports.append(AccessibilityReport(
+            name, score, summary_text(summary), attachment, failed, summary.strip()
+        ))
     return reports
+
+
+def report_details_html(reports):
+    """Same content as report_details, keeping the summary's nested lists."""
+    return "\n".join(
+        f"<h3>Accessibility report: {html.escape(report.filename)}</h3>\n"
+        f"<p>Accessibility score: "
+        f"{html.escape(f'{report.score}/100') if report.score is not None else 'Not available'}</p>\n"
+        f"{report.summary_html or html.escape(report.summary).replace(chr(10), '<br>')}"
+        for report in reports
+    )
 
 
 def report_details(reports):
@@ -238,8 +257,13 @@ def html_template_to_text_template(html_template):
     return f"Subject: {' '.join(parser.title.split())}\n\n{body}\n"
 
 
-def render_notification_email(template_path, values, required_placeholders=("edit_url", "accessibility_summary")):
-    """Return (subject, text body, html body) from one HTML template file."""
+def render_notification_email(template_path, values, required_placeholders=("edit_url", "accessibility_summary"),
+                              html_values=None):
+    """Return (subject, text body, html body) from one HTML template file.
+
+    html_values are trusted, already-escaped HTML fragments that replace the escaped
+    plain value in the HTML part only.
+    """
     html_template = template_path.read_text(encoding="utf-8")
     subject, body = render_notification_template(
         html_template_to_text_template(html_template), values, required_placeholders
@@ -248,6 +272,7 @@ def render_notification_email(template_path, values, required_placeholders=("edi
         key: html.escape(str(value)).replace("\n", "<br>\n")
         for key, value in values.items()
     }
+    escaped.update(html_values or {})
     return subject, body, Template(html_template).substitute(escaped)
 
 
@@ -275,6 +300,7 @@ def send_accessibility_notification(submission_id, fields, reports, missing_sour
         template_path,
         values,
         required_placeholders=("edit_url",) if missing_source else ("edit_url", "accessibility_summary"),
+        html_values={"accessibility_summary": report_details_html(reports)},
     )
     msg = EmailMessage()
     msg["From"] = MAIL_FROM

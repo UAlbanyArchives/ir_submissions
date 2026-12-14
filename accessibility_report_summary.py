@@ -82,12 +82,13 @@ def create_summary(data):
                     f'<li><a href="{TABLE_HEADER_GUIDE}">How to mark table headers in Word</a></li>'
                 )
 
-            examples = finding.get("examples", [])
-            if examples:
-                details.append("<li>Examples<ul>")
-                for example in examples:
-                    details.append(f"<li>{html.escape(str(example))}</li>")
-                details.append("</ul></li>")
+            # These are typically base64 images and not useful in practice
+            #examples = finding.get("examples", [])
+            #if examples:
+            #    details.append("<li>Examples<ul>")
+            #    for example in examples:
+            #        details.append(f"<li>{html.escape(str(example))}</li>")
+            #    details.append("</ul></li>")
 
             if details:
                 parts.extend(["<ul>", *details, "</ul>"])

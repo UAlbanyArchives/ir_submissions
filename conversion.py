@@ -3,9 +3,11 @@
 import html
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -189,6 +191,13 @@ def convert_docx(folder, name, reserved_pdf_names=(), language=None):
     return created
 
 
+DEFAULT_A11Y_MAX_HTML = 10_000_000
+A11Y_LAUNCH = (
+    "import sys; from a11y_toolkit import a11yaudit; a11yaudit.MAX_HTML = int(sys.argv[1]); "
+    "from a11y_toolkit.a11y import main; sys.exit(main(sys.argv[2:]))"
+)
+
+
 def check_accessibility(folder, html_name):
     """Audit an html file with a11y-toolkit and write its reports.
 
@@ -196,14 +205,21 @@ def check_accessibility(folder, html_name):
     <stem>_summary-report.html; returns the names of the files created.
     """
     stem = Path(html_name).stem
+    # a11ytoolkit hard-codes a 3 MB HTML limit; raise it through its module constant.
+    max_html = int(os.environ.get("A11Y_MAX_HTML_BYTES", DEFAULT_A11Y_MAX_HTML))
     result = subprocess.run(
-        ["a11ytoolkit", "audit", "--file", str((folder / html_name).resolve()), "--lang", "en"],
+        [sys.executable, "-c", A11Y_LAUNCH, str(max_html),
+         "audit", "--file", str((folder / html_name).resolve()), "--lang", "en"],
         capture_output=True, text=True, encoding="utf-8", timeout=180,
     )
     try:
         data = json.loads(result.stdout)
+        if result.returncode != 0 or not isinstance(data, dict) or "error" in data:
+            error = data.get("error") if isinstance(data, dict) else None
+            log.error("Accessibility audit failed for %s: %s", html_name, error or data)
+            return []
     except ValueError:
-        log.warning("a11y-toolkit failed for %s: %s", html_name, (result.stderr or result.stdout).strip()[:500])
+        log.error("a11y-toolkit failed for %s: %s", html_name, (result.stderr or result.stdout).strip()[:500])
         return []
     audit_name = f"{stem}.json"
     docx_name = f"{stem}-accessibility-report.docx"

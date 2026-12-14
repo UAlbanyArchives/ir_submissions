@@ -30,6 +30,16 @@ def _safe_regular(path):
     return stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode)
 
 
+HEARTBEAT_MAX_AGE = 60
+
+
+def _launcher_alive(jobs_dir):
+    try:
+        return time.time() - (jobs_dir / "launcher.heartbeat").stat().st_mtime < HEARTBEAT_MAX_AGE
+    except OSError:
+        return False
+
+
 def run_conversion(folder, name, reserved_pdf_names=(), language=None, *,
                    jobs_dir, wait_seconds=900, poll_interval=0.5):
     """Convert folder/name in a sandbox and return the created filenames.
@@ -44,6 +54,11 @@ def run_conversion(folder, name, reserved_pdf_names=(), language=None, *,
         log.warning("Conversion source is not a regular file, skipping: %s", name)
         return []
     job_id = uuid.uuid4().hex
+    if not _launcher_alive(jobs_dir):
+        raise ConversionUnavailable(
+            f"Conversion launcher is not running (no recent heartbeat in {jobs_dir}); "
+            "start launcher.py on the Docker host"
+        )
     incoming, results = jobs_dir / "incoming", jobs_dir / "results"
     temporary, job_dir, result_dir = incoming / f".tmp-{job_id}", incoming / job_id, results / job_id
     try:

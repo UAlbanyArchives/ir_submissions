@@ -47,7 +47,6 @@ def test_accessibility_summary_includes_finding_details(signal):
             "count": 3,
             "issue": "Issue with <element>",
             "remediation": 'Add an "accessible" name',
-            "examples": ["example <one>", "example & two"],
             "paths": ["div > input"],
         }],
     })
@@ -56,8 +55,6 @@ def test_accessibility_summary_includes_finding_details(signal):
     assert "Count: 3" in summary
     assert "Issue with &lt;element&gt;" in summary
     assert "Add an &quot;accessible&quot; name" in summary
-    assert "example &lt;one&gt;" in summary
-    assert "example &amp; two" in summary
     assert "Example locations" not in summary
     assert "div &gt; input" not in summary
 
@@ -284,6 +281,9 @@ def test_table_header_guide_is_in_submitter_email(monkeypatch, tmp_path):
     body = message.get_body(preferencelist=("plain",)).get_content()
     assert "https://accessibility.psu.edu/microsoftoffice/microsofttableheaders/" in body
     assert "Mark headers with <th>." in body
+    assert "\n  - Remediation: Mark headers with &lt;th&gt;.".replace("&lt;", "<").replace("&gt;", ">") in body
+    html_body = message.get_body(preferencelist=("html",)).get_content()
+    assert "<ul>\n<li>Missing headers\n<ul>" in html_body
 
 
 def test_approval_notification_includes_current_files_and_review_request(monkeypatch):
