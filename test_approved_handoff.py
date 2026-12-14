@@ -879,3 +879,22 @@ def test_libanswers_closure_failure_is_reported(monkeypatch):
     monkeypatch.setattr("integrations.request_with_retry", lambda *args, **kwargs: Response({"status": {"value": 1}}))
     with pytest.raises(RuntimeError, match="closure could not be verified"):
         client.close_ticket("42")
+
+
+def test_handoff_events_record_history_and_failures_once(workflow):
+    workflow.fail_upload = True
+    workflow.poll()
+    workflow.poll()
+
+    history = workflow.store.events("123")
+    kinds = [item["event_type"] for item in history]
+    assert kinds.count("approval_handoff_started") == 1
+    assert kinds.count("approval_handoff_failed") == 1
+    assert kinds.count("approval_handoff_recovered") == 1
+    assert kinds[-2:] == ["ticket_closed", "approval_handoff_recovered"]
+    for kind in ("nocodb_source_deleted", "jotform_submission_deleted", "approval_email_smtp_accepted"):
+        assert kinds.count(kind) == 1
+    email = next(item for item in history if item["event_type"] == "approval_email_smtp_accepted")
+    assert email["details"]["delivery_confirmed"] is False
+    workflow.poll()
+    assert len(workflow.store.events("123")) == len(history)

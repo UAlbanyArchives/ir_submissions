@@ -38,6 +38,22 @@ that NocoDB value blank. The original Jotform answer remains in the submission's
 `metadata.yml` on disk. The automatic-response status is an exception: if
 NocoDB rejects it, synchronization fails and retries rather than clearing it.
 
+### Submission event history
+
+`sync.sqlite3` also holds `submission_events`, an append-only log (inserts only;
+triggers reject updates and deletes) of significant events per submission:
+receipt/edits with file hashes, conversion and accessibility audits, NocoDB
+sync and transfer, ticket creation/closure, notifications, Jotform deletion,
+and failures/recoveries. Events are written in the same transaction as the
+related checkpoint where possible, deduplicated across retries, and kept after
+source records are deleted. Each event has a `basis`: `observed` or `assumed`.
+Email events mean the SMTP server accepted the message (`delivery_confirmed`
+is false), not that it was delivered. Routine polling is not logged.
+
+View a submission's chronological history with:
+
+    python state_store.py history <submission_id> [--db path\to\sync.sqlite3]
+
 ### Approved submissions
 
 The approval workflow is in `approved_handoff.py`. NocoDB and LibAnswers API
@@ -144,15 +160,15 @@ For each new or edited submission, local files are uploaded to NocoDB
 | NocoDB field | Content |
 |---|---|
 | Original File | Files uploaded to Jotform (`.docx`, `.tex`, etc.) |
-| Display HTML | Generated `.html` |
-| Markdown | Generated `.md` |
+| Display HTML | Generated `.html`, sanitized with `nh3` to a static subset (no scripts, styles, forms, embeds, event handlers, or non-web links) |
+| Markdown | Generated `.md`, converted from the sanitized HTML with raw HTML disabled |
 | PDF | DOCX converted to tagged PDF with PDF/UA export enabled |
 | Accessibility report | `<name>-accessibility-report.docx` |
 | Accessibility summary | `<name>_summary-report.html` contents (rich text) |
 
 PDFs are exported directly from DOCX by LibreOffice. Tagged PDF and PDF/UA
 export options are enabled. If no PDF is generated, existing PDF attachments
-are left unchanged and may therefore be outdated.
+are left unchanged and reflects the original submission.
 
 The HTML is audited with `a11ytoolkit audit`; the raw result is saved as
 `<name>.json` next to the files, and the docx and summary are built from it by

@@ -1,5 +1,6 @@
 ﻿import json
 import html
+import hashlib
 import logging
 import math
 import mimetypes
@@ -19,6 +20,7 @@ from typing import Optional
 from urllib.parse import unquote, urlparse
 
 import requests
+import nh3
 import pycountry
 import yaml
 
@@ -26,7 +28,7 @@ from config import Config
 from approved_handoff import ApprovalHandoff
 from integrations import LibAnswersClient, NocoDBClient, PermanentHttpError
 from mapper import map_submitter_and_generated
-from state_store import SyncState, SyncStateStore
+from state_store import SyncState, SyncStateStore, event
 from accessibility_report_docx import create_report
 from accessibility_report_summary import IGNORED_SIGNALS, create_summary
 
@@ -318,35 +320,125 @@ def language_tag(value):
     return "-".join([code, *parts[1:]])
 
 
+HTML_TAGS = {
+    "a", "abbr", "b", "blockquote", "br", "caption", "cite", "code", "col", "colgroup",
+    "dd", "del", "div", "dl", "dt", "em", "figcaption", "figure", "h1", "h2", "h3",
+    "h4", "h5", "h6", "header", "hr", "i", "img", "ins", "li", "mark", "ol", "p", "pre",
+    "q", "s", "section", "small", "span", "strong", "sub", "sup", "table", "tbody", "td",
+    "tfoot", "th", "thead", "tr", "u", "ul",
+    # MathML
+    "math", "mi", "mn", "mo", "ms", "mtext", "mrow", "mfrac", "msqrt", "mroot", "msub",
+    "msup", "msubsup", "munder", "mover", "munderover", "mtable", "mtr", "mtd", "mspace",
+    "mstyle", "mpadded", "menclose", "mphantom", "semantics", "annotation",
+}
+HTML_ATTRIBUTES = {
+    "*": {"id", "class", "lang", "dir", "title", "role", "aria-label"},
+    "a": {"href"},
+    "img": {"src", "alt", "width", "height"},
+    "td": {"colspan", "rowspan", "headers"},
+    "th": {"colspan", "rowspan", "headers", "scope"},
+    "ol": {"start", "type"},
+    "col": {"span"},
+    "colgroup": {"span"},
+    "math": {"display"},
+    "mi": {"mathvariant"},
+    "mo": {"stretchy", "fence", "separator", "form"},
+    "mstyle": {"displaystyle", "scriptlevel"},
+    "mtable": {"columnalign"},
+    "mfrac": {"linethickness"},
+    "annotation": {"encoding"},
+}
+HTML_LINK_SCHEMES = ("http:", "https:", "mailto:", "#")
+HTML_PAGE = (
+    '<!DOCTYPE html>\n<html{lang}>\n<head>\n<meta charset="utf-8">\n'
+    '<meta name="viewport" content="width=device-width, initial-scale=1.0">\n'
+    "<title>{title}</title>\n"
+    "<style>body{{max-width:40em;margin:0 auto;padding:1em;line-height:1.5}}"
+    "img{{max-width:100%}}table{{border-collapse:collapse}}"
+    "td,th{{border:1px solid #767676;padding:.25em .5em}}</style>\n"
+    "</head>\n<body>\n{body}\n</body>\n</html>\n"
+)
+
+
+def _allowed_html_attribute(tag, attribute, value):
+    """Allow only web links and embedded raster images; drop everything else."""
+    lowered = value.strip().lower()
+    if tag == "a" and attribute == "href":
+        return value if lowered.startswith(HTML_LINK_SCHEMES) else None
+    if tag == "img" and attribute == "src":
+        return value if re.match(r"data:image/(png|jpe?g|gif|webp);base64,", lowered) else None
+    return value
+
+
+def sanitize_html(document, language=None):
+    """Reduce converted HTML to a static academic-document subset.
+
+    Scripts, styles, forms, embedded objects, event handlers and unsafe URLs are
+    removed; the page shell is rebuilt so no source markup survives outside the body.
+    """
+    body = re.search(r"<body[^>]*>(.*)</body>", document, re.DOTALL | re.IGNORECASE)
+    title = re.search(r"<title[^>]*>(.*?)</title>", document, re.DOTALL | re.IGNORECASE)
+    clean = nh3.clean(
+        body.group(1) if body else document,
+        tags=HTML_TAGS,
+        attributes=HTML_ATTRIBUTES,
+        attribute_filter=_allowed_html_attribute,
+        url_schemes={"http", "https", "mailto", "data"},
+        link_rel="noopener noreferrer",
+        strip_comments=True,
+    )
+    return HTML_PAGE.format(
+        lang=f' lang="{html.escape(language, quote=True)}"' if language else "",
+        title=html.escape(html.unescape(title.group(1).strip())) if title else "",
+        body=clean,
+    )
+
+
 def convert_docx(folder, name, reserved_pdf_names=(), language=None):
     """Make Markdown, HTML, and tagged PDF copies; return created filenames."""
     created = []
-    for fmt, ext in (("gfm", ".md"), ("html", ".html")):
-        out = Path(name).with_suffix(ext).name
+    html_out = Path(name).with_suffix(".html").name
+    md_out = Path(name).with_suffix(".md").name
+    for fmt, out in (("html", html_out), ("gfm-raw_html", md_out)):
         try:
-            cmd = [
-                "pandoc", str(folder / name),
-                "-f", "docx",
-                "-t", fmt,
-                "-o", str(folder / out),
-            ]
             if fmt == "html":
-                cmd.extend([
+                cmd = [
+                    "pandoc", str(folder / name),
+                    "-f", "docx",
+                    "-t", "html",
+                    "-o", str(folder / out),
                     "--standalone",
                     "--embed-resources",
                     "--mathml",
-                ])
+                ]
                 if language:
                     cmd.extend(["--metadata", f"lang={language}"])
+            else:
+                # Markdown is derived from the sanitized HTML so it cannot reintroduce
+                # active content; raw HTML is also disabled in the output.
+                cmd = [
+                    "pandoc", str(folder / html_out),
+                    "-f", "html",
+                    "-t", fmt,
+                    "-o", str(folder / out),
+                ]
             subprocess.run(
                 cmd,
                 check=True, capture_output=True, text=True, timeout=120,
             )
+            if fmt == "html":
+                path = folder / out
+                path.write_text(
+                    sanitize_html(path.read_text(encoding="utf-8"), language), encoding="utf-8"
+                )
             created.append(out)
             if fmt == "html":
                 created.extend(check_accessibility(folder, out))
         except Exception as e:
             log.warning("pandoc failed for %s -> %s: %s", name, out, getattr(e, "stderr", e))
+            if fmt == "html" and out not in created:
+                (folder / out).unlink(missing_ok=True)
+                break
 
     stem = Path(name).stem
     pdf_name = f"{stem}.pdf"
@@ -668,15 +760,29 @@ def accessibility_summary(folder, metadata):
     return "\n".join(parts) or None
 
 
+def file_hashes(folder, names):
+    return {
+        name: hashlib.sha256((folder / name).read_bytes()).hexdigest()
+        for name in sorted(names) if (folder / name).is_file()
+    }
+
+
 def finish_pending_notifications(submission_id):
     """Finish recording accepted emails before processing another version."""
     for modified, ticket_id, record_id, details in _sync_store.pending_notifications(submission_id):
         if not _sync_store.has_step(submission_id, modified, "notification_recorded"):
             _libanswers_client.update_ticket_details(ticket_id, details)
-            _sync_store.mark_step(submission_id, modified, "notification_recorded")
+            _sync_store.mark_step(submission_id, modified, "notification_recorded", [event(
+                "ticket_notification_recorded", {"ticket_id": ticket_id, "modified": modified},
+                dedupe_key=modified,
+            )])
         if not _sync_store.has_step(submission_id, modified, "status_updated"):
             _nocodb_client.update_record(record_id, {"Status": STATUS_AUTO_RESPONDED})
-            _sync_store.mark_step(submission_id, modified, "status_updated")
+            _sync_store.mark_step(submission_id, modified, "status_updated", [event(
+                "nocodb_status_updated",
+                {"record_id": record_id, "status": STATUS_AUTO_RESPONDED, "modified": modified},
+                dedupe_key=modified,
+            )])
         state = _sync_store.get(submission_id)
         if state is None:
             raise RuntimeError(f"Missing synchronization state for {submission_id}")
@@ -720,9 +826,11 @@ def _poll():
     for submission_id in _sync_store.pending_notification_ids():
         try:
             finish_pending_notifications(submission_id)
-        except Exception:
+            _sync_store.record_recovery(submission_id, "notification_finalization_recovered")
+        except Exception as exc:
             counts["failed"] += 1
             pending_failures.add(submission_id)
+            _sync_store.record_failure(submission_id, "notification_finalization_failed", exc)
             log.exception(
                 "Failed recording submitter notification",
                 extra={"jotform_submission_id": submission_id},
@@ -769,6 +877,18 @@ def _poll():
 
             local_files = metadata.get("files") or []
             folder = OUT_DIR / submission_id
+            history = [event(
+                "submission_received" if is_new else "submission_edited",
+                {"modified": modified, "files": file_hashes(folder, metadata.get("originals") or [])},
+                dedupe_key=modified,
+            )]
+            if metadata.get("generated"):
+                history.append(event(
+                    "conversion_completed",
+                    {"modified": modified, "files": file_hashes(folder, metadata["generated"])},
+                    dedupe_key=modified,
+                ))
+            _sync_store.record_event(submission_id, *history)
             fields = map_submitter_and_generated(metadata, local_files)
             if (
                 _nocodb_client.table_id == approval_table and state
@@ -779,6 +899,17 @@ def _poll():
             reports = accessibility_reports(folder, metadata)
             missing_source = missing_source_file(metadata)
             needs_notification = missing_source or any(report.failed for report in reports)
+            _sync_store.record_event(submission_id, event(
+                "accessibility_audit_completed",
+                {
+                    "modified": modified,
+                    "missing_source_file": missing_source,
+                    "reports": [
+                        {"file": r.filename, "score": r.score, "failed": r.failed} for r in reports
+                    ],
+                },
+                dedupe_key=modified,
+            ))
             notification_sent = _sync_store.has_step(submission_id, modified, "notification_sent")
             fields["Status"] = (
                 STATUS_AUTO_RESPONDED if notification_sent
@@ -801,7 +932,11 @@ def _poll():
                 jotform_modified=state.jotform_modified if state else "",
                 last_synced=state.last_synced if state else "",
             )
-            _sync_store.save_relationship(relationship)
+            _sync_store.save_relationship(relationship, [event(
+                "nocodb_record_synced",
+                {"record_id": record_id, "modified": modified, "created": not (state and state.nocodb_record_id)},
+                dedupe_key=f"{record_id}:{modified}",
+            )])
             for field_name, paths in attachment_files(folder, metadata).items():
                 _nocodb_client.replace_attachments(record_id, field_name, paths)
             log.info("NocoDB attachments uploaded", extra={"jotform_submission_id": submission_id})
@@ -815,7 +950,10 @@ def _poll():
                     ticket_details(submission_id, fields, record_id, reports),
                 )
                 relationship.libanswers_ticket_id = ticket_id
-                _sync_store.save_relationship(relationship)
+                _sync_store.save_relationship(relationship, [event(
+                    "ticket_created", {"ticket_id": ticket_id, "record_id": record_id},
+                    dedupe_key=str(ticket_id),
+                )])
                 _sync_store.mark_step(submission_id, modified, "ticket_prepared")
                 log.info(
                     "LibAnswers ticket created",
@@ -825,7 +963,11 @@ def _poll():
                 submitter = metadata.get("submitter") or {}
                 sender = str(fields.get("Email") or submitter.get("email") or "") or None
                 send_ticket_reply(submission_id, fields, record_id, changes, modified, sender)
-                _sync_store.mark_step(submission_id, modified, "edit_reply_sent")
+                _sync_store.mark_step(submission_id, modified, "edit_reply_sent", [event(
+                    "edit_reply_smtp_accepted",
+                    {"ticket_id": ticket_id, "modified": modified, "delivery_confirmed": False},
+                    dedupe_key=modified,
+                )])
                 log.info(
                     "LibAnswers reply emailed",
                     extra={"jotform_submission_id": submission_id, "ticket_id": ticket_id},
@@ -850,7 +992,11 @@ def _poll():
                     send_accessibility_notification(
                         submission_id, fields, reports, missing_source=missing_source
                     )
-                    _sync_store.mark_step(submission_id, modified, "notification_sent")
+                    _sync_store.mark_step(submission_id, modified, "notification_sent", [event(
+                        "submitter_notification_smtp_accepted",
+                        {"ticket_id": ticket_id, "modified": modified, "delivery_confirmed": False},
+                        dedupe_key=modified,
+                    )])
                     log.info(
                         "Submitter notification emailed",
                         extra={"jotform_submission_id": submission_id, "ticket_id": ticket_id},
@@ -860,13 +1006,15 @@ def _poll():
             relationship.jotform_modified = modified
             relationship.last_synced = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
             _sync_store.save_relationship(relationship)
+            _sync_store.record_recovery(submission_id, "submission_processing_recovered")
             counts["new" if is_new else "updated"] += 1
             log.info(
                 "Submission synchronized",
                 extra={"jotform_submission_id": submission_id, "status": "new" if is_new else "updated"},
             )
-        except Exception:
+        except Exception as exc:
             counts["failed"] += 1
+            _sync_store.record_failure(submission_id, "submission_processing_failed", exc)
             log.exception(
                 "Failed processing submission",
                 extra={"jotform_submission_id": submission_id},

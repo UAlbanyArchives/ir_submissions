@@ -15,6 +15,7 @@ from urllib.parse import quote, urljoin, urlsplit
 import requests
 
 from integrations import PermanentHttpError, request_with_retry
+from state_store import event
 
 
 log = logging.getLogger("ir_submissions")
@@ -49,13 +50,18 @@ class ApprovalHandoff:
                     db.execute("UPDATE approval_handoffs SET data = ? WHERE submission_id = ?",
                                (json.dumps(handoff, sort_keys=True), submission_id))
 
-    def _save(self, handoff):
+    def _save(self, handoff, *events):
         with sqlite3.connect(self.store.db_path) as db:
             db.execute(
                 """INSERT INTO approval_handoffs VALUES (?, ?)
                    ON CONFLICT(submission_id) DO UPDATE SET data=excluded.data""",
                 (handoff["submission_id"], json.dumps(handoff, sort_keys=True)),
             )
+            self.store._insert_events(db, handoff["submission_id"], events)
+
+    @staticmethod
+    def _event(handoff, event_type, details=None, basis="observed", key=None):
+        return event(event_type, details, basis, f"{handoff['temp_name']}:{key or ''}")
 
     def _all(self):
         with sqlite3.connect(self.store.db_path) as db:
@@ -328,7 +334,12 @@ class ApprovalHandoff:
             self._check_jotform(handoff)
         self.send_approval(handoff["submission_id"], handoff["values"], attachments)
         handoff["approval_email_sent"] = True
-        self._save(handoff)
+        digest = hashlib.sha256(json.dumps(
+            [handoff["values"], handoff["attachments"]], sort_keys=True).encode()).hexdigest()
+        self._save(handoff, self._event(
+            handoff, "approval_email_smtp_accepted",
+            {"delivery_confirmed": False, "content_sha256": digest}, key=digest,
+        ))
         log.info("Approval email accepted for submission %s", handoff["submission_id"])
 
     def _values(self, fields, source_schema, target_schema):
@@ -401,7 +412,11 @@ class ApprovalHandoff:
             "destination_id": "", "stage": "prepared",
         }
         self._check_jotform(handoff)
-        self._save(handoff)
+        self._save(handoff, self._event(handoff, "approval_handoff_started", {
+            "source_record_id": source_id, "ticket_id": handoff["ticket_id"],
+            "modified": handoff["modified"], "package_manifest": handoff["manifest"],
+            "attachments": handoff["attachments"],
+        }))
         return handoff
 
     def _create_destination(self, handoff):
@@ -412,7 +427,9 @@ class ApprovalHandoff:
                 raise RuntimeError("Destination creation outcome is uncertain; reconcile manually")
             handoff["destination_id"] = str(matches[0]["id"])
             handoff["stage"] = "created"
-            self._save(handoff)
+            self._save(handoff, self._event(handoff, "nocodb_destination_created", {
+                "destination_record_id": handoff["destination_id"],
+            }, basis="assumed", key="recovered"))
             return
         if matches:
             raise RuntimeError("Metadata-review record already exists")
@@ -437,7 +454,9 @@ class ApprovalHandoff:
             raise RuntimeError("Destination creation did not return a record ID")
         handoff["destination_id"] = str(record_id)
         handoff["stage"] = "created"
-        self._save(handoff)
+        self._save(handoff, self._event(handoff, "nocodb_destination_created", {
+            "destination_record_id": handoff["destination_id"],
+        }))
 
     def _upload(self, handoff, attachments):
         schema = self._schema(self.destination_table)
@@ -477,7 +496,10 @@ class ApprovalHandoff:
         self._check_destination(handoff)
         if handoff["stage"] == "created":
             handoff["stage"] = "uploaded"
-            self._save(handoff)
+            self._save(handoff, self._event(handoff, "nocodb_attachments_uploaded", {
+                "destination_record_id": handoff["destination_id"],
+                "attachments": handoff["attachments"],
+            }))
 
     def _move_package(self, handoff):
         source = self.output_dir / handoff["submission_id"]
@@ -504,7 +526,9 @@ class ApprovalHandoff:
                 raise RuntimeError("Metadata-review package verification failed")
             temporary.rename(destination)
         handoff["stage"] = "copied"
-        self._save(handoff)
+        self._save(handoff, self._event(handoff, "package_copied_to_review", {
+            "package_manifest": handoff["manifest"],
+        }))
 
     def _remove_source_package(self, handoff):
         source = self.output_dir / handoff["submission_id"]
@@ -523,7 +547,7 @@ class ApprovalHandoff:
                 raise RuntimeError("Source package changed during removal")
             shutil.rmtree(source)
         handoff["stage"] = "package_moved"
-        self._save(handoff)
+        self._save(handoff, self._event(handoff, "source_package_removed"))
 
     def _delete_source(self, handoff):
         initiating_delete = handoff["stage"] == "package_moved"
@@ -553,7 +577,9 @@ class ApprovalHandoff:
             else:
                 raise RuntimeError("NocoDB source record still exists after deletion")
         handoff["stage"] = "source_deleted"
-        self._save(handoff)
+        self._save(handoff, self._event(handoff, "nocodb_source_deleted", {
+            "source_record_id": handoff["source_id"],
+        }))
 
     def _finish(self, handoff):
         submission_id = handoff["submission_id"]
@@ -579,11 +605,13 @@ class ApprovalHandoff:
                         code = result.get("responseCode") if isinstance(result, dict) else None
                         raise RuntimeError(f"Jotform deletion was not confirmed (responseCode={code!r})")
             handoff["stage"] = "jotform_deleted"
-            self._save(handoff)
+            self._save(handoff, self._event(handoff, "jotform_submission_deleted"))
         if handoff["stage"] == "jotform_deleted":
             self.libanswers.close_ticket(handoff["ticket_id"])
             handoff["stage"] = "done"
-            self._save(handoff)
+            self._save(handoff, self._event(handoff, "ticket_closed", {
+                "ticket_id": handoff["ticket_id"],
+            }))
 
     def _resume(self, handoff):
         stage = handoff["stage"]
@@ -636,19 +664,25 @@ class ApprovalHandoff:
                 continue
             try:
                 self._resume(handoff)
-            except Exception:
+                self.store.record_recovery(handoff["submission_id"], "approval_handoff_recovered")
+            except Exception as exc:
                 failed += 1
+                self.store.record_failure(handoff["submission_id"], "approval_handoff_failed", exc)
                 log.exception("Approved handoff failed for submission %s", handoff["submission_id"])
         known = {item["submission_id"] for item in handoffs}
         for record in self._records(self.source.table_id, "(Approved,checked)"):
             submission_id = str((record.get("fields") or {}).get("Submission ID") or "")
             if submission_id in known or submission_id in excluded_ids:
                 continue
+            handoff = None
             try:
                 handoff = self._prepare(record)
                 known.add(handoff["submission_id"])
                 self._resume(handoff)
-            except Exception:
+                self.store.record_recovery(submission_id, "approval_handoff_recovered")
+            except Exception as exc:
                 failed += 1
+                if handoff:
+                    self.store.record_failure(submission_id, "approval_handoff_failed", exc)
                 log.exception("Could not hand off approved submission %s", submission_id)
         return failed

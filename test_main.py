@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -473,11 +474,21 @@ def test_submission_language_after_upload_is_used_for_html(monkeypatch, tmp_path
     convert.assert_called_once_with(tmp_path / submission["id"], "some_document.docx", set(), "en")
 
 
+def write_pandoc_output(command):
+    """Stand in for pandoc by writing a minimal output file."""
+    if command[0] == "pandoc":
+        Path(command[command.index("-o") + 1]).write_text(
+            "<html><head><title>T</title></head><body><p>Hi</p></body></html>"
+            if "--standalone" in command else "Hi\n",
+            encoding="utf-8",
+        )
+
 def test_pandoc_html_gets_language_without_changing_markdown(tmp_path, monkeypatch):
     commands = []
 
     def run(command, **kwargs):
         commands.append(command)
+        write_pandoc_output(command)
         if "--convert-to" in command:
             output_dir = Path(command[command.index("--outdir") + 1])
             (output_dir / "paper.pdf").write_bytes(b"%PDF-1.7\nresult")
@@ -486,7 +497,7 @@ def test_pandoc_html_gets_language_without_changing_markdown(tmp_path, monkeypat
     monkeypatch.setattr(main.subprocess, "run", run)
     monkeypatch.setattr(main, "check_accessibility", lambda folder, name: [])
     main.convert_docx(tmp_path, "paper.docx", language="en")
-    markdown, html_command = commands[:2]
+    html_command, markdown = commands[:2]
     assert "--metadata" not in markdown
     assert html_command[html_command.index("--metadata") + 1] == "lang=en"
 
@@ -497,6 +508,7 @@ def test_convert_docx_creates_tagged_pdf_and_keeps_pandoc_outputs(tmp_path, monk
 
     def run(command, **kwargs):
         calls.append((command, kwargs))
+        write_pandoc_output(command)
         if "--convert-to" in command:
             output_dir = Path(command[command.index("--outdir") + 1])
             (output_dir / "paper.pdf").write_bytes(b"%PDF-1.7\nresult")
@@ -506,7 +518,7 @@ def test_convert_docx_creates_tagged_pdf_and_keeps_pandoc_outputs(tmp_path, monk
     monkeypatch.setattr(main, "check_accessibility", lambda folder, name: ["paper.json"])
     result = main.convert_docx(tmp_path, "paper.docx")
 
-    assert result == ["paper.md", "paper.html", "paper.json", "paper.pdf"]
+    assert result == ["paper.html", "paper.json", "paper.md", "paper.pdf"]
     assert (tmp_path / "paper.pdf").read_bytes() == b"%PDF-1.7\nresult"
     command, kwargs = calls[-1]
     export = command[command.index("--convert-to") + 1]
@@ -522,6 +534,7 @@ def test_convert_docx_creates_tagged_pdf_and_keeps_pandoc_outputs(tmp_path, monk
 @pytest.mark.parametrize("failure", ["timeout", "error", "unavailable", "missing", "invalid"])
 def test_pdf_conversion_failure_preserves_other_outputs(tmp_path, monkeypatch, caplog, failure):
     def run(command, **kwargs):
+        write_pandoc_output(command)
         if "--convert-to" in command:
             if failure == "timeout":
                 raise subprocess.TimeoutExpired(command, 120)
@@ -538,7 +551,7 @@ def test_pdf_conversion_failure_preserves_other_outputs(tmp_path, monkeypatch, c
     monkeypatch.setattr(main, "check_accessibility", lambda folder, name: [])
     result = main.convert_docx(tmp_path, "paper.docx")
 
-    assert result == ["paper.md", "paper.html"]
+    assert result == ["paper.html", "paper.md"]
     assert "PDF" in caplog.text
     assert not (tmp_path / "paper.pdf").exists()
 
@@ -1342,3 +1355,91 @@ def test_credentials_and_tokens_are_not_in_logs(caplog):
     log_text = caplog.text
     assert "client-secret" not in log_text
     assert "do-not-log-token" not in log_text
+
+
+def test_event_history_is_append_only_deduplicated_and_cli_readable(tmp_path, capsys):
+    from state_store import event, main as state_main
+    path = str(tmp_path / "sync.sqlite3")
+    store = SyncStateStore(path)
+    store.record_event("1", event("submission_received", {"files": {"a": "h"}}, dedupe_key="v1"))
+    store.record_event("1", event("submission_received", dedupe_key="v1"))
+    store.mark_step("1", "v1", "ticket_prepared", [event("ticket_created", {"ticket_id": "t"})])
+    store.record_failure("1", "submission_processing_failed", RuntimeError("boom"))
+    store.record_failure("1", "submission_processing_failed", RuntimeError("boom"))
+    store.record_recovery("1", "submission_processing_recovered")
+    store.record_recovery("1", "submission_processing_recovered")
+
+    assert [e["event_type"] for e in store.events("1")] == [
+        "submission_received", "ticket_created",
+        "submission_processing_failed", "submission_processing_recovered",
+    ]
+    with sqlite3.connect(path) as db:
+        for statement in ("UPDATE submission_events SET event_type = 'x'", "DELETE FROM submission_events"):
+            with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+                db.execute(statement)
+
+    assert state_main(["history", "1", "--db", path]) == 0
+    output = capsys.readouterr().out.splitlines()
+    assert len(output) == 4 and "ticket_created" in output[1] and "[observed]" in output[1]
+
+
+def test_poll_records_history_and_keeps_it_after_state_changes(monkeypatch, tmp_path):
+    submission_id = SUBMISSION["id"]
+    folder = tmp_path / submission_id
+    folder.mkdir()
+    (folder / "document.pdf").write_bytes(b"pdf")
+    metadata = {
+        "id": submission_id, "submitter": {"name": "A", "email": "a@example.com"},
+        "fields": {}, "files": ["document.pdf"], "generated": [], "originals": ["document.pdf"],
+    }
+    sub = dict(SUBMISSION, updated_at="2026-10-23 10:00:00")
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main, "fetch_submissions", lambda: [sub])
+    monkeypatch.setattr(main, "save_submission", lambda _: metadata)
+    store = SyncStateStore(str(tmp_path / "sync.sqlite3"))
+    noco, la = mock.Mock(), mock.Mock()
+    noco.find_by_submission_id.return_value = None
+    noco.create_record.return_value = "noco-1"
+    noco.record_url.return_value = "https://example.com/record"
+    la.create_ticket.side_effect = [RuntimeError("down"), RuntimeError("down"), "ticket-1"]
+    monkeypatch.setattr(main, "_sync_store", store)
+    monkeypatch.setattr(main, "_nocodb_client", noco)
+    monkeypatch.setattr(main, "_libanswers_client", la)
+    monkeypatch.setattr(main.smtplib, "SMTP", lambda *a, **k: mock.MagicMock())
+
+    for _ in range(3):
+        main.poll()
+
+    kinds = [e["event_type"] for e in store.events(submission_id)]
+    assert kinds.count("submission_received") == 1
+    assert kinds.count("accessibility_audit_completed") == 1
+    assert kinds.count("nocodb_record_synced") == 1
+    assert kinds.count("submission_processing_failed") == 1
+    assert kinds.count("ticket_created") == 1
+    assert kinds[-1] == "submission_processing_recovered"
+    received = store.events(submission_id)[0]["details"]["files"]
+    assert received == {"document.pdf": __import__("hashlib").sha256(b"pdf").hexdigest()}
+
+
+def test_sanitize_html_keeps_academic_content_and_removes_active_content():
+    raw = (
+        '<html onload="x()"><head><title>A &amp; B</title><style>p{}</style>'
+        '<script>alert(1)</script></head><body onload="x()">'
+        '<h1 id="t">Title</h1><script>alert(1)</script>'
+        '<p style="x" onclick="x()">Text <a href="javascript:alert(1)">bad</a> '
+        '<a href="https://example.org">good</a> <a href="#note">note</a></p>'
+        '<iframe src="https://evil.example"></iframe><form action="/x"><input></form>'
+        '<img src="data:image/png;base64,AAAA" alt="ok" onerror="x()">'
+        '<img src="data:image/svg+xml;base64,AAAA"><img src="https://evil.example/t.png">'
+        '<math display="block"><mi>x</mi><mo>=</mo><mn>1</mn></math>'
+        '<table><tr><td colspan="2">cell</td></tr></table></body></html>'
+    )
+    result = main.sanitize_html(raw, "en")
+
+    assert '<html lang="en">' in result and "<title>A &amp; B</title>" in result
+    for forbidden in ("onload", "onclick", "onerror", "script", "alert", "iframe", "<form",
+                      "<input", "javascript:", "svg", "evil.example", 'style="'):
+        assert forbidden not in result
+    for kept in ('<h1 id="t">', 'href="https://example.org"', 'href="#note"',
+                 'src="data:image/png;base64,AAAA"', "<math", "<mi>x</mi>", 'colspan="2"'):
+        assert kept in result

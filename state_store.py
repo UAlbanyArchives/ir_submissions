@@ -1,10 +1,19 @@
+import argparse
+import json
 import os
 import sqlite3
+import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+
+
+def event(event_type, details=None, basis="observed", dedupe_key=None):
+    """Describe a history event; basis is "observed" or "assumed"."""
+    return {"type": event_type, "details": details, "basis": basis, "dedupe_key": dedupe_key}
 
 
 @dataclass
@@ -56,6 +65,91 @@ class SyncStateStore:
                 )
                 """
             )
+            # Append-only history, deliberately unlinked from the state tables so it
+            # survives deletion of source records.
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS submission_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    submission_id TEXT NOT NULL,
+                    occurred_at TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    basis TEXT NOT NULL DEFAULT 'observed',
+                    dedupe_key TEXT,
+                    details TEXT NOT NULL DEFAULT '{}'
+                )
+                """
+            )
+            connection.execute(
+                """CREATE UNIQUE INDEX IF NOT EXISTS submission_events_dedupe
+                   ON submission_events (submission_id, event_type, dedupe_key)
+                   WHERE dedupe_key IS NOT NULL"""
+            )
+            connection.execute(
+                """CREATE INDEX IF NOT EXISTS submission_events_by_submission
+                   ON submission_events (submission_id, id)"""
+            )
+            for operation in ("UPDATE", "DELETE"):
+                connection.execute(
+                    f"""CREATE TRIGGER IF NOT EXISTS submission_events_no_{operation.lower()}
+                        BEFORE {operation} ON submission_events
+                        BEGIN SELECT RAISE(ABORT, 'submission_events is append-only'); END"""
+                )
+
+    @staticmethod
+    def _insert_events(connection, submission_id, events):
+        for item in events:
+            connection.execute(
+                """INSERT OR IGNORE INTO submission_events
+                   (submission_id, occurred_at, event_type, basis, dedupe_key, details)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    submission_id,
+                    datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                    item["type"],
+                    item.get("basis") or "observed",
+                    item.get("dedupe_key"),
+                    json.dumps(item.get("details") or {}, sort_keys=True, default=str),
+                ),
+            )
+
+    def record_event(self, submission_id: str, *events) -> None:
+        with sqlite3.connect(self.db_path) as connection:
+            self._insert_events(connection, submission_id, events)
+
+    def events(self, submission_id: str):
+        with sqlite3.connect(self.db_path) as connection:
+            rows = connection.execute(
+                """SELECT occurred_at, event_type, basis, details FROM submission_events
+                   WHERE submission_id = ? ORDER BY id""",
+                (submission_id,),
+            ).fetchall()
+        return [
+            {"occurred_at": at, "event_type": kind, "basis": basis, "details": json.loads(details)}
+            for at, kind, basis, details in rows
+        ]
+
+    def record_failure(self, submission_id: str, failure_type: str, error: Exception) -> None:
+        """Record a failure once per distinct error, not on every retry."""
+        message = str(error)[:500]
+        self.record_event(submission_id, event(
+            failure_type, {"error_type": type(error).__name__, "error": message},
+            dedupe_key=f"{type(error).__name__}:{message}",
+        ))
+
+    def record_recovery(self, submission_id: str, recovery_type: str) -> None:
+        """Record a recovery only when the latest failure/recovery event is a failure."""
+        with sqlite3.connect(self.db_path) as connection:
+            row = connection.execute(
+                """SELECT event_type FROM submission_events
+                   WHERE submission_id = ?
+                     AND (event_type LIKE '%\\_failed' ESCAPE '\\'
+                          OR event_type LIKE '%\\_recovered' ESCAPE '\\')
+                   ORDER BY id DESC LIMIT 1""",
+                (submission_id,),
+            ).fetchone()
+            if row and row[0].endswith("_failed"):
+                self._insert_events(connection, submission_id, [event(recovery_type)])
 
     @contextmanager
     def poll_lock(self):
@@ -96,17 +190,18 @@ class SyncStateStore:
             ).fetchone()
         return row is not None
 
-    def mark_step(self, jotform_id: str, jotform_modified: str, step: str) -> None:
+    def mark_step(self, jotform_id: str, jotform_modified: str, step: str, events=()) -> None:
         with sqlite3.connect(self.db_path) as connection:
             connection.execute(
                 """INSERT OR IGNORE INTO submission_progress
                    (jotform_id, jotform_modified, step) VALUES (?, ?, ?)""",
                 (jotform_id, jotform_modified, step),
             )
+            self._insert_events(connection, jotform_id, events)
 
     def prepare_notification(
         self, jotform_id: str, jotform_modified: str, ticket_id: str,
-        record_id: str, ticket_details: str,
+        record_id: str, ticket_details: str, events=(),
     ) -> None:
         with sqlite3.connect(self.db_path) as connection:
             connection.execute(
@@ -119,6 +214,7 @@ class SyncStateStore:
                        ticket_details=excluded.ticket_details""",
                 (jotform_id, jotform_modified, ticket_id, record_id, ticket_details),
             )
+            self._insert_events(connection, jotform_id, events)
 
     def pending_notifications(self, jotform_id: str):
         with sqlite3.connect(self.db_path) as connection:
@@ -169,7 +265,7 @@ class SyncStateStore:
             ).fetchone()
         return SyncState(*row) if row else None
 
-    def save_relationship(self, state: SyncState) -> None:
+    def save_relationship(self, state: SyncState, events=()) -> None:
         with sqlite3.connect(self.db_path) as connection:
             connection.execute(
                 """
@@ -193,11 +289,39 @@ class SyncStateStore:
                     state.last_synced,
                 ),
             )
+            self._insert_events(connection, state.jotform_id, events)
 
-    def mark_synced(self, jotform_id: str, jotform_modified: str) -> None:
+    def mark_synced(self, jotform_id: str, jotform_modified: str, events=()) -> None:
         state = self.get(jotform_id)
         if state is None:
             return
         state.jotform_modified = jotform_modified
         state.last_synced = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
-        self.save_relationship(state)
+        self.save_relationship(state, events)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Inspect the synchronization database")
+    parser.add_argument("command", choices=["history"])
+    parser.add_argument("submission_id")
+    parser.add_argument(
+        "--db",
+        default=os.environ.get(
+            "STATE_DB_PATH", str(Path(os.environ.get("OUTPUT_DIR", "/data")) / "sync.sqlite3")
+        ),
+    )
+    args = parser.parse_args(argv)
+    if not Path(args.db).is_file():
+        parser.error(f"database not found: {args.db}")
+    history = SyncStateStore(args.db).events(args.submission_id)
+    if not history:
+        print(f"No events recorded for submission {args.submission_id}")
+        return 1
+    for item in history:
+        print(f"{item['occurred_at']}  {item['event_type']}  [{item['basis']}]  "
+              f"{json.dumps(item['details'], sort_keys=True)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

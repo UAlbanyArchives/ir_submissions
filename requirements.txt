@@ -1,6 +1,7 @@
 requests
 pyyaml
 pycountry
+nh3
 python-docx
 a11y-toolkit
 pytest
