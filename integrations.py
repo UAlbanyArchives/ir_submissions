@@ -3,7 +3,10 @@ import json
 import logging
 import mimetypes
 import re
+import smtplib
 import time
+from email.message import EmailMessage
+from email.utils import formataddr
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 from urllib.parse import quote
@@ -81,7 +84,19 @@ class LibAnswersClient:
         create_path: str,
         update_path: str,
         timeout: int = 60,
+        mail_from: str = "",
+        ticket_email: str = "",
+        smtp_host: str = "localhost",
+        smtp_port: int = 25,
+        lookup_attempts: int = 3,
+        lookup_delay: float = 10.0,
     ):
+        self.mail_from = mail_from
+        self.ticket_email = ticket_email
+        self.smtp_host = smtp_host
+        self.smtp_port = smtp_port
+        self.lookup_attempts = lookup_attempts
+        self.lookup_delay = lookup_delay
         self.base_url = base_url.rstrip("/")
         self.client_id = client_id
         self.client_secret = client_secret
@@ -134,36 +149,66 @@ class LibAnswersClient:
     def _headers(self) -> Dict[str, str]:
         return {"Authorization": f"Bearer {self._get_token()}", "Accept": "application/json"}
 
-    def create_ticket(self, submitter_name: str, submitter_email: str, subject: str, summary: str) -> str:
-        payload = {
-            "quid": self.queue_id,
-            "pname": submitter_name,
-            "pemail": submitter_email,
-            "pquestion": subject,
-            "pdetails": summary,
-        }
-        response = request_with_retry(
-            "POST",
-            self.base_url + self.create_path,
-            session=self.session,
-            timeout=self.timeout,
-            headers=self._headers(),
-            data=payload,
+    def _get_json(self, path: str, **kwargs: Any) -> Any:
+        return request_with_retry(
+            "GET", self.base_url + path, session=self.session, timeout=self.timeout,
+            headers=self._headers(), **kwargs,
+        ).json()
+
+    def find_ticket_id(self, subject: str, max_candidates: int = 50) -> Optional[str]:
+        """Find the newest ticket in our queue whose subject matches exactly, or None.
+
+        /ticket/listids returns the newest tickets across all queues and ignores
+        `quid`, and some listed tickets cannot be viewed, so each ticket is checked
+        with /ticket/{id}/view and unviewable ones are skipped.
+        """
+        data = self._get_json("/api/1.1/ticket/listids", params={"quid": self.queue_id})
+        ids = sorted({int(item) for item in data.get("ticket_ids", [])}, reverse=True)
+        for ticket_id in ids[:max_candidates]:
+            try:
+                view = self._get_json(f"/api/1.1/ticket/{ticket_id}/view")
+            except PermanentHttpError:
+                continue
+            if not isinstance(view, dict) or str(view.get("pquestion", "")).strip() != subject:
+                continue
+            queue = view.get("queue")
+            if isinstance(queue, dict) and str(queue.get("id")) != str(self.queue_id):
+                continue
+            return str(ticket_id)
+        return None
+
+    def create_ticket(
+        self, submitter_name: str, submitter_email: str, subject: str, summary: str,
+        message_id: str = "",
+    ) -> str:
+        """Create a ticket by emailing the queue, then look up its numeric ID.
+
+        Only an email can carry the Message-ID that later replies thread on. The
+        lookup is by subject, so a retry after a failed lookup finds the ticket
+        instead of sending the email again.
+        """
+        ticket_id = self.find_ticket_id(subject)
+        if ticket_id:
+            return ticket_id
+        msg = EmailMessage()
+        # LibAnswers makes the sender the ticket's patron; the SMTP envelope sender
+        # stays mail_from so the relay sees an address it is configured for.
+        msg["From"] = formataddr((submitter_name, submitter_email)) if submitter_email else self.mail_from
+        msg["To"] = self.ticket_email
+        msg["Subject"] = subject
+        if message_id:
+            msg["Message-ID"] = message_id
+        msg.set_content(summary)
+        with smtplib.SMTP(self.smtp_host, self.smtp_port, timeout=60) as smtp:
+            smtp.send_message(msg, from_addr=self.mail_from)
+        for attempt in range(self.lookup_attempts):
+            time.sleep(self.lookup_delay)
+            ticket_id = self.find_ticket_id(subject)
+            if ticket_id:
+                return ticket_id
+        raise RuntimeError(
+            f"LibAnswers ticket for {subject!r} was emailed but not found yet; it will be looked up on the next poll"
         )
-        data = response.json()
-        ticket_id = ""
-        if isinstance(data, dict):
-            # The verified create response carries only `ticketUrl`; it is stored as
-            # the ticket reference when no explicit ID field is returned.
-            ticket_id = str(
-                data.get("id") or data.get("ticket_id") or data.get("ticketId") or data.get("ticketUrl") or ""
-            )
-        if not ticket_id:
-            keys = sorted(data) if isinstance(data, dict) else type(data).__name__
-            raise RuntimeError(
-                f"LibAnswers create-ticket response did not contain a ticket ID; response keys: {keys}"
-            )
-        return ticket_id
 
     @staticmethod
     def ticket_numeric_id(ticket_ref: str) -> str:

@@ -10,6 +10,7 @@ import smtplib
 import time
 from dataclasses import dataclass
 from email.message import EmailMessage
+from email.utils import make_msgid
 from html.parser import HTMLParser
 from pathlib import Path
 from string import Template
@@ -616,12 +617,13 @@ def describe_changes(old_metadata, new_fields):
     ]
 
 
-def send_ticket_reply(submission_id, fields, record_id, changes, modified, sender_email=None):
+def send_ticket_reply(submission_id, fields, record_id, changes, modified, sender_email=None, message_id=None):
     """Email a reply to the LibAnswers queue so the edit is documented on the ticket.
 
     LibAnswers only threads a reply into the ticket when it comes from the ticket's
     patron (the submitter), so the From header uses their address. The SMTP envelope
-    sender stays MAIL_FROM so the relay sees a sender it is configured for.
+    sender stays MAIL_FROM so the relay sees a sender it is configured for. When the
+    ticket's original Message-ID is known, In-Reply-To and References thread the reply.
     """
     subject = os.environ.get("TICKET_REPLY_SUBJECT", "Re: IR submission {submission_id}").format(
         submission_id=submission_id
@@ -638,6 +640,9 @@ def send_ticket_reply(submission_id, fields, record_id, changes, modified, sende
     msg["From"] = sender_email or MAIL_FROM
     msg["To"] = TICKET_EMAIL
     msg["Subject"] = subject
+    if message_id:
+        msg["In-Reply-To"] = message_id
+        msg["References"] = message_id
     msg.set_content("\n".join(lines))
     with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=60) as s:
         s.send_message(msg, from_addr=MAIL_FROM)
@@ -716,7 +721,8 @@ def finish_pending_notifications(submission_id):
 
 def poll():
     global _sync_store
-    if _sync_store is None:
+    if _sync_store is None or not Path(_sync_store.db_path).exists():
+        # Also recreates the schema if the database file was deleted while running.
         _sync_store = SyncStateStore(os.environ.get("STATE_DB_PATH", str(OUT_DIR / "sync.sqlite3")))
     with _sync_store.poll_lock():
         _poll()
@@ -735,6 +741,10 @@ def _poll():
             os.environ.get("LIBANSWERS_TOKEN_URL", "https://albany.libanswers.com/api/1.1/oauth/token"),
             os.environ.get("LIBANSWERS_TICKET_CREATE_PATH", "/api/1.1/ticket/create"),
             os.environ.get("LIBANSWERS_TICKET_UPDATE_PATH") or "/api/1.1/ticket/{ticket_id}/update",
+            mail_from=MAIL_FROM,
+            ticket_email=TICKET_EMAIL,
+            smtp_host=SMTP_HOST,
+            smtp_port=SMTP_PORT,
         )
     if _nocodb_client is None:
         _nocodb_client = NocoDBClient(
@@ -854,6 +864,7 @@ def _poll():
                 local_directory=str(folder),
                 jotform_modified=state.jotform_modified if state else "",
                 last_synced=state.last_synced if state else "",
+                libanswers_message_id=state.libanswers_message_id if state else None,
             )
             _sync_store.save_relationship(relationship, [event(
                 "nocodb_record_synced",
@@ -866,15 +877,25 @@ def _poll():
 
             if not ticket_id:
                 submitter = metadata.get("submitter") or {}
+                # The Message-ID is persisted before the email is sent so replies can
+                # thread on it even if the ticket lookup has to be retried.
+                if not relationship.libanswers_message_id:
+                    relationship.libanswers_message_id = make_msgid(
+                        domain=MAIL_FROM.rpartition("@")[2] or None
+                    )
+                    _sync_store.save_relationship(relationship)
                 ticket_id = _libanswers_client.create_ticket(
                     str(submitter.get("name") or fields.get("Author Name") or ""),
                     str(fields.get("Email") or submitter.get("email") or ""),
                     f"IR submission {submission_id}",
                     ticket_details(submission_id, fields, record_id, reports),
+                    relationship.libanswers_message_id,
                 )
                 relationship.libanswers_ticket_id = ticket_id
                 _sync_store.save_relationship(relationship, [event(
-                    "ticket_created", {"ticket_id": ticket_id, "record_id": record_id},
+                    "ticket_created",
+                    {"ticket_id": ticket_id, "record_id": record_id,
+                     "message_id": relationship.libanswers_message_id},
                     dedupe_key=str(ticket_id),
                 )])
                 _sync_store.mark_step(submission_id, modified, "ticket_prepared")
@@ -885,7 +906,10 @@ def _poll():
             elif not is_new and not _sync_store.has_step(submission_id, modified, "edit_reply_sent"):
                 submitter = metadata.get("submitter") or {}
                 sender = str(fields.get("Email") or submitter.get("email") or "") or None
-                send_ticket_reply(submission_id, fields, record_id, changes, modified, sender)
+                send_ticket_reply(
+                    submission_id, fields, record_id, changes, modified, sender,
+                    relationship.libanswers_message_id,
+                )
                 _sync_store.mark_step(submission_id, modified, "edit_reply_sent", [event(
                     "edit_reply_smtp_accepted",
                     {"ticket_id": ticket_id, "modified": modified, "delivery_confirmed": False},

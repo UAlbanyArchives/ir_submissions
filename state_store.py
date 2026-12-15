@@ -24,6 +24,7 @@ class SyncState:
     local_directory: str = ""
     jotform_modified: str = ""
     last_synced: str = ""
+    libanswers_message_id: Optional[str] = None
 
 
 class SyncStateStore:
@@ -43,6 +44,9 @@ class SyncStateStore:
                 )
                 """
             )
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(synchronization_state)")}
+            if "libanswers_message_id" not in columns:
+                connection.execute("ALTER TABLE synchronization_state ADD COLUMN libanswers_message_id TEXT")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS submission_progress (
@@ -259,7 +263,7 @@ class SyncStateStore:
         with sqlite3.connect(self.db_path) as connection:
             row = connection.execute(
                 """SELECT jotform_id, libanswers_ticket_id, nocodb_record_id,
-                          local_directory, jotform_modified, last_synced
+                          local_directory, jotform_modified, last_synced, libanswers_message_id
                    FROM synchronization_state WHERE jotform_id = ?""",
                 (jotform_id,),
             ).fetchone()
@@ -271,14 +275,15 @@ class SyncStateStore:
                 """
                 INSERT INTO synchronization_state (
                     jotform_id, libanswers_ticket_id, nocodb_record_id,
-                    local_directory, jotform_modified, last_synced
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    local_directory, jotform_modified, last_synced, libanswers_message_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(jotform_id) DO UPDATE SET
                     libanswers_ticket_id=excluded.libanswers_ticket_id,
                     nocodb_record_id=excluded.nocodb_record_id,
                     local_directory=excluded.local_directory,
                     jotform_modified=excluded.jotform_modified,
-                    last_synced=excluded.last_synced
+                    last_synced=excluded.last_synced,
+                    libanswers_message_id=excluded.libanswers_message_id
                 """,
                 (
                     state.jotform_id,
@@ -287,6 +292,7 @@ class SyncStateStore:
                     state.local_directory,
                     state.jotform_modified,
                     state.last_synced,
+                    state.libanswers_message_id,
                 ),
             )
             self._insert_events(connection, state.jotform_id, events)
