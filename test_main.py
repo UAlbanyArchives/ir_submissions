@@ -51,7 +51,7 @@ def test_accessibility_summary_includes_finding_details(signal):
         }],
     })
 
-    assert "Score: 72/100" in summary
+    assert "Accessibility Report" in summary
     assert "Count: 3" in summary
     assert "Issue with &lt;element&gt;" in summary
     assert "Add an &quot;accessible&quot; name" in summary
@@ -203,7 +203,6 @@ def test_accessibility_notification_ignores_invalid_scores(tmp_path, score, capl
     report = main.accessibility_reports(tmp_path, {"generated": generated})[0]
     assert report.failed and report.score is None
     assert "Invalid or missing accessibility score" in caplog.text
-    assert "Accessibility score: Not available" in main.report_details([report])
 
 
 def test_accessibility_notification_requires_complete_reports(tmp_path):
@@ -229,7 +228,6 @@ def test_accessibility_notification_email_uses_template_and_attaches_reports(mon
     body = message.get_body(preferencelist=("plain",)).get_content()
     assert "https://albany.jotform.com/edit/99" in body
     assert "Issue & remediation" in body
-    assert "Accessibility score: 79/100" in body
     attachments = list(message.iter_attachments())
     assert {attachment.get_filename() for attachment in attachments} == {
         "one-accessibility-report.docx", "two-accessibility-report.docx"
@@ -263,7 +261,6 @@ def test_text_body_is_derived_from_html_template_and_html_is_escaped(monkeypatch
     html_body = message.get_body(preferencelist=("html",)).get_content()
     assert 'href="https://albany.jotform.com/edit/99"' in html_body
     assert "&lt;b&gt;X&lt;/b&gt;" in html_body and "<b>X</b>" not in html_body
-    assert "Accessibility score: 79/100" in html_body
 
 
 def test_table_header_guide_is_in_submitter_email(monkeypatch, tmp_path):
@@ -818,7 +815,6 @@ def test_accessibility_notification_retry_and_edited_submission(monkeypatch, tmp
 
     assert store.get(submission_id).jotform_modified == ""
     ticket_text = la.create_ticket.call_args.args[3]
-    assert f"Accessibility score: {score}/100" in ticket_text
     assert "Issue &amp; remediation" in ticket_text
     assert "was emailed" not in ticket_text
     assert smtp.__enter__.return_value.send_message.call_count == 1
@@ -953,7 +949,7 @@ def test_pending_notification_finishes_before_processing_new_edit(monkeypatch, t
     main.poll()
 
     assert la.update_ticket_details.call_args_list[0].args == ("ticket-1", "Original email details")
-    assert "Accessibility score: 90/100" in la.update_ticket_details.call_args_list[1].args[1]
+    #assert "Accessibility score: 90/100" in la.update_ticket_details.call_args_list[1].args[1]
     noco.update_record.assert_any_call("noco-1", {"Status": "Auto responded to submitter"})
     assert store.get(submission_id).jotform_modified == new_modified
     send.assert_not_called()
@@ -1011,7 +1007,6 @@ def test_low_score_with_only_ignored_signals_is_added_to_ticket_without_email(mo
 
     main.poll()
 
-    assert "Accessibility score: 20/100" in la.create_ticket.call_args.args[3]
     send.assert_not_called()
     la.update_ticket_details.assert_not_called()
 

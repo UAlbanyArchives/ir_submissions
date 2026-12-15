@@ -160,9 +160,6 @@ def accessibility_reports(folder, metadata):
 def report_details_html(reports):
     """Same content as report_details, keeping the summary's nested lists."""
     return "\n".join(
-        f"<h3>Accessibility report: {html.escape(report.filename)}</h3>\n"
-        f"<p>Accessibility score: "
-        f"{html.escape(f'{report.score}/100') if report.score is not None else 'Not available'}</p>\n"
         f"{report.summary_html or html.escape(report.summary).replace(chr(10), '<br>')}"
         for report in reports
     )
@@ -170,8 +167,6 @@ def report_details_html(reports):
 
 def report_details(reports):
     return "\n\n".join(
-        f"Accessibility report: {report.filename}\n"
-        f"Accessibility score: {f'{report.score}/100' if report.score is not None else 'Not available'}\n"
         f"{report.summary}"
         for report in reports
     )

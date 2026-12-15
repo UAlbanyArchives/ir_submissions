@@ -53,7 +53,7 @@ def create_summary(data):
     ]
 
     parts = [
-        f"<h2>Score: {html.escape(str(score))}/100</h2>"
+        f"<h2>Accessibility Report</h2>"
     ]
 
     if findings:
