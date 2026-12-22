@@ -11,6 +11,7 @@ services:
       LOG_LEVEL: "${LOG_LEVEL:-INFO}"
     volumes:
       - "${STORAGE_DIR}:/data"
+      - "./state:/app/state"
       - "./templates:/app/templates:ro"
       # Job queue shared with the launcher service. No Docker socket.
       - "${JOBS_DIR:-./jobs}:/jobs"

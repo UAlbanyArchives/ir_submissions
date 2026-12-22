@@ -10,4 +10,5 @@ metadata_review
 # Local conversion queue and launcher scratch
 jobs/
 .launcher-work/
+state/
 *.log

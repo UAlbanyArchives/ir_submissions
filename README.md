@@ -27,10 +27,32 @@ NocoDB requires `NOCODB_BASE_URL`, `NOCODB_API_TOKEN`, and
 
 ## State and integrations
 
-Synchronization relationships are stored in `sync.sqlite3` inside the storage
-directory. The Jotform ID is the stable key. A ticket or NocoDB record ID is
-saved immediately after it is successfully created, allowing a later failure to
-retry without duplicating completed work.
+By default, synchronization relationships are stored in `sync.sqlite3` inside
+the storage directory. The Jotform ID is the stable key. A ticket or NocoDB
+record ID is saved immediately after it is successfully created, allowing a
+later failure to retry without duplicating completed work.
+
+If the storage directory is on mounted you can keep the SQLite database on a
+local filesystem instead. For example, add the following entries to the existing
+`environment` and `volumes` sections of the `ir_submissions` service in
+`docker-compose.yml`:
+
+```yaml
+    environment:
+      STATE_DB_PATH: state/sync.sqlite3
+    volumes:
+      - "./state:/app/state"
+```
+
+Keep the existing entries in both sections. The relative database path resolves
+to `/app/state/sync.sqlite3` inside the container; the mount persists it in the
+project's `state` directory on the Docker host. Ensure that directory is on a
+local filesystem and writable by the container. It is ignored by Git.
+
+When moving an existing database, stop the polling service first, use SQLite's
+backup facility to copy the database to the new location, and verify the copy
+before restarting. Preserve and regularly back up this database: it contains
+checkpoints and event history, not just synchronization relationships.
 
 NocoDB submitter fields are mapped in `mapper.py`; staff-managed fields are
 excluded from synchronization updates.
