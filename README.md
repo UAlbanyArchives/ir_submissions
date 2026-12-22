@@ -347,6 +347,10 @@ as before; rejected or failed conversions are logged and skipped as before. App 
 (`/jobs`) and `CONVERSION_WAIT_SECONDS` (900). Only `.docx` is supported; the job `format` field is the
 extension point for `.tex`.
 
+Converter warnings are logged by the launcher and summarized by the app, even
+when other outputs were created successfully. Partial conversions are not
+automatically retried; check the launcher logs for the complete warning.
+
 ## Tests
 Tests are in `test_main.py`, `test_workflow.py`, and `test_sandbox.py` and use `pytest`. Pandoc, a11ytoolkit, and network calls are mocked, and no environment variables are needed.
 

@@ -59,7 +59,7 @@ def run():
 
 
 def main():
-    logging.basicConfig(level=logging.INFO, stream=sys.stderr)
+    logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
     try:
         return run()
     except InvalidDocument as exc:

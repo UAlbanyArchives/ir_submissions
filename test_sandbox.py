@@ -1,6 +1,7 @@
 import io
 import json
 import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -189,7 +190,7 @@ def test_symlinked_source_rejected(tmp_path):
         launcher.copy_regular(job / "source", tmp_path / "copy", 1000)
 
 
-def fake_container(monkeypatch, outputs=None, code=0, error=None, calls=None):
+def fake_container(monkeypatch, outputs=None, code=0, error=None, calls=None, stderr="boom"):
     def run(command, **kwargs):
         if calls is not None:
             calls.append(command)
@@ -201,7 +202,7 @@ def fake_container(monkeypatch, outputs=None, code=0, error=None, calls=None):
                 (out / name).write_bytes(data)
             (out / "result.json").write_text(json.dumps(
                 {"status": "ok", "message": "", "created": list(outputs or {})}))
-        return subprocess.CompletedProcess(command, code, "", "boom")
+        return subprocess.CompletedProcess(command, code, "", stderr)
     monkeypatch.setattr(launcher.subprocess, "run", run)
 
 
@@ -219,6 +220,34 @@ def test_successful_job_collects_outputs_and_cleans_up(tmp_path, monkeypatch):
     assert (cfg.results / job_id / "files" / "paper.html").read_bytes() == b"<html/>"
     assert not (cfg.work_dir / job_id).exists()
     assert any(c[:3] == ["docker", "rm", "-f"] for c in calls)
+
+
+def test_successful_job_logs_converter_warnings(tmp_path, monkeypatch, caplog):
+    cfg = config(tmp_path)
+    job_id = submit(cfg)
+    warning = "LibreOffice PDF conversion failed for paper.docx: timed out"
+    fake_container(monkeypatch, {"paper.html": b"<html/>"}, stderr=warning)
+    launcher.process_job(job_id, cfg)
+    assert result(cfg)["status"] == "ok"
+    assert result(cfg)["message"] == warning
+    assert job_id in caplog.text
+    assert warning in caplog.text
+
+
+def test_converter_logs_warnings_but_not_routine_info():
+    script = (
+        "import logging, converter_job\n"
+        "def run():\n"
+        "    log = logging.getLogger('ir_submissions')\n"
+        "    log.info('routine information')\n"
+        "    log.warning('PDF conversion failed')\n"
+        "    return 0\n"
+        "converter_job.run = run\n"
+        "raise SystemExit(converter_job.main())\n"
+    )
+    completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+    assert "PDF conversion failed" in completed.stderr
+    assert "routine information" not in completed.stderr
 
 
 def test_invalid_docx_never_starts_container(tmp_path, monkeypatch):
@@ -334,6 +363,15 @@ def test_client_installs_outputs_and_cleans_up(tmp_path, folder, monkeypatch):
     assert seen["spec"]["reserved_pdf_names"] == ["paper.pdf"]
     assert list((jobs / "incoming").iterdir()) == [] and list((jobs / "results").iterdir()) == []
     assert (folder / "paper.docx").exists()
+
+
+def test_client_logs_warnings_from_successful_conversion(tmp_path, folder, monkeypatch, caplog):
+    status = {"status": "ok", "message": "LibreOffice PDF conversion failed", "created": ["paper.html"]}
+    monkeypatch.setattr(sandbox_client, "_wait_for_status",
+                        fake_launcher(tmp_path, status, {"paper.html": b"<html/>"}))
+    assert sandbox_client.run_conversion(folder, "paper.docx", jobs_dir=tmp_path / "jobs") == ["paper.html"]
+    assert "paper.docx" in caplog.text
+    assert "LibreOffice PDF conversion failed" in caplog.text
 
 
 @pytest.mark.parametrize("status", ["rejected", "failed", "timeout"])

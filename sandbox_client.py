@@ -79,6 +79,8 @@ def run_conversion(folder, name, reserved_pdf_names=(), language=None, *,
         if status["status"] != "ok":
             log.warning("Conversion %s for %s: %s", status["status"], name, status.get("message"))
             return []
+        if status.get("message"):
+            log.warning("Conversion warning for %s: %s", name, status["message"])
         return _install_outputs(result_dir / "files", status["created"], Path(folder))
     finally:
         shutil.rmtree(temporary, ignore_errors=True)

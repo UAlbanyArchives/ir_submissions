@@ -159,6 +159,9 @@ def run_container(job_id, input_dir, output_dir, config):
         return "unavailable", f"Docker could not be started: {exc.strerror or exc}"
     finally:
         remove_container(job_id)
+    if completed.returncode == 0 and completed.stderr.strip():
+        log.warning("Converter job %s reported:\n%s", job_id, completed.stderr.strip())
+        return "ok", completed.stderr.strip()[:500]
     if completed.returncode in UNAVAILABLE_EXIT_CODES:
         return "unavailable", (completed.stderr or "Container failed to start").strip()[-300:]
     return ("ok" if completed.returncode == 0 else "failed",
