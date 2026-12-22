@@ -26,6 +26,7 @@ import yaml
 from config import Config
 from workflow import StageWorkflow
 from integrations import LibAnswersClient, NocoDBClient, PermanentHttpError
+from logging_config import log_level
 from mapper import map_submitter_and_generated
 from sandbox_client import run_conversion
 from state_store import SyncState, SyncStateStore, event
@@ -1058,7 +1059,7 @@ if __name__ == "__main__":
 
     handler = logging.StreamHandler()
     handler.setFormatter(StructuredFormatter("%(asctime)s %(levelname)s %(message)s"))
-    logging.basicConfig(level=logging.INFO, handlers=[handler])
+    logging.basicConfig(level=log_level(), handlers=[handler])
     try:
         startup_config = Config.from_env()
         startup_libanswers = LibAnswersClient(

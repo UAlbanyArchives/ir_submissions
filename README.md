@@ -41,6 +41,41 @@ that NocoDB value blank. The original Jotform answer remains in the submission's
 status are exceptions: if NocoDB rejects them, synchronization fails and
 retries rather than clearing them.
 
+### Logging
+
+View logs with `docker compose logs -f ir_submissions` or
+`docker compose logs -f launcher`.
+
+Set `LOG_LEVEL` in `.env` for both services. The default is `INFO`; accepted
+values are `DEBUG`, `INFO`, `WARNING`, `ERROR`, and `CRITICAL` (case-insensitive).
+For example:
+
+```text
+LOG_LEVEL=WARNING
+```
+
+Run `docker compose up -d --build` once to build images with this setting.
+Apply subsequent changes by recreating the services with `docker compose up -d`.
+Invalid levels stop the affected service at startup.
+
+The launcher's `json-file` logs rotate at 10 MB per file with up to 3 files.
+Adjust `max-size` and `max-file` under `launcher.logging.options` in
+`docker-compose.yml`. The polling service has no explicit rotation settings and
+uses the Docker daemon's logging defaults. To set its rotation independently,
+add this under `ir_submissions` in `docker-compose.yml`:
+
+```yaml
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+```
+
+After changing Compose logging settings, recreate the affected container with
+`docker compose up -d <service>`. Existing containers retain their prior
+settings until recreated.
+
 ### Submission event history
 
 `sync.sqlite3` also holds `submission_events`, an append-only log (inserts only;
@@ -109,6 +144,12 @@ a duplicate email. A Jotform edit detected before deletion requires staff
 review again. A submission whose Jotform processing or accessibility
 notification recording failed is excluded from workflow polling until that
 work succeeds, to avoid advancing an out-of-date record.
+
+If approval reports a missing synchronization state, ticket reference, or
+timestamp, or a mismatched NocoDB record ID, check that the correct storage
+directory and state database are mounted. Restore or reconcile the original
+database and ticket relationship before retrying; the service will not guess
+which ticket to close or delete a submission without a verified relationship.
 
 Attachments are downloaded from NocoDB, not local copies. Redirects are allowed
 only to the configured NocoDB origin and `https://process.archives.albany.edu`;

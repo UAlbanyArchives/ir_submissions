@@ -227,10 +227,17 @@ class StageWorkflow:
         if not self.store.has_step(key, APPROVAL_STEP, "dates_initialized"):
             return
         submission_id = str(fields.get("Submission ID") or "")
+        if not submission_id.isdigit():
+            raise RuntimeError("Approved record has a missing or invalid Submission ID")
         state = self.store.get(submission_id)
-        if (not submission_id.isdigit() or not state or state.nocodb_record_id != record_id
-                or not state.libanswers_ticket_id or not state.jotform_modified):
-            raise RuntimeError("Approved record has no complete synchronization state")
+        if not state:
+            raise RuntimeError("Approved submission has no synchronization state")
+        if state.nocodb_record_id != record_id:
+            raise RuntimeError("Approved record does not match the stored NocoDB record ID")
+        if not state.libanswers_ticket_id:
+            raise RuntimeError("Approved submission has no stored LibAnswers ticket reference")
+        if not state.jotform_modified:
+            raise RuntimeError("Approved submission has no synchronized Jotform timestamp")
         version = state.jotform_modified
         if self.store.has_step(key, version, "ticket_closed"):
             return

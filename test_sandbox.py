@@ -7,10 +7,40 @@ from pathlib import Path
 import pytest
 
 import launcher
+import logging_config
 import sandbox_client
 from docx_validation import DocxLimits, InvalidDocument, validate_docx
 
 CONTENT_TYPES = '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>'
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    (None, "INFO"), ("debug", "DEBUG"), (" warning ", "WARNING"), ("ERROR", "ERROR"),
+])
+def test_log_level_environment(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv("LOG_LEVEL", raising=False)
+    else:
+        monkeypatch.setenv("LOG_LEVEL", value)
+    assert logging_config.log_level() == expected
+
+
+def test_invalid_log_level_fails(monkeypatch):
+    monkeypatch.setenv("LOG_LEVEL", "verbose")
+    with pytest.raises(ValueError, match="Invalid LOG_LEVEL"):
+        logging_config.log_level()
+
+
+def test_launcher_uses_configured_log_level(monkeypatch):
+    monkeypatch.setenv("LOG_LEVEL", "warning")
+
+    def check_configuration(**kwargs):
+        assert kwargs["level"] == "WARNING"
+        raise SystemExit
+
+    monkeypatch.setattr(launcher.logging, "basicConfig", check_configuration)
+    with pytest.raises(SystemExit):
+        launcher.main([])
 
 
 def make_docx(path, extra=None, skip=(), compression=zipfile.ZIP_DEFLATED):

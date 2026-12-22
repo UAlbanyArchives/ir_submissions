@@ -8,6 +8,7 @@ services:
     environment:
       OUTPUT_DIR: /data
       CONVERSION_JOBS_DIR: /jobs
+      LOG_LEVEL: "${LOG_LEVEL:-INFO}"
     volumes:
       - "${STORAGE_DIR}:/data"
       - "./templates:/app/templates:ro"
@@ -25,6 +26,8 @@ services:
     restart: unless-stopped
     network_mode: none
     read_only: true
+    environment:
+      LOG_LEVEL: "${LOG_LEVEL:-INFO}"
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]

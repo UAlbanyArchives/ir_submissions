@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from docx_validation import DocxLimits, InvalidDocument, validate_docx
+from logging_config import log_level
 
 log = logging.getLogger("ir_launcher")
 
@@ -370,7 +371,7 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(level=log_level(), format="%(asctime)s %(levelname)s %(message)s")
     launcher = Launcher(parse_args(argv))
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, lambda *_: launcher.stop.set())

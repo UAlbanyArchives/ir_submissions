@@ -260,6 +260,34 @@ def test_changed_jotform_does_not_email_or_delete(flow, monkeypatch):
     flow.libanswers.close_ticket.assert_not_called()
 
 
+@pytest.mark.parametrize(("problem", "message"), [
+    ("invalid_id", "missing or invalid Submission ID"),
+    ("missing_state", "has no synchronization state"),
+    ("record_mismatch", "does not match the stored NocoDB record ID"),
+    ("missing_ticket", "has no stored LibAnswers ticket reference"),
+    ("missing_timestamp", "has no synchronized Jotform timestamp"),
+])
+def test_approval_reports_the_specific_missing_relationship(flow, caplog, problem, message):
+    state = flow.store.get("123")
+    if problem == "invalid_id":
+        flow.source.row["fields"]["Submission ID"] = "invalid"
+    elif problem == "missing_state":
+        flow.source.row["fields"]["Submission ID"] = "456"
+    else:
+        if problem == "record_mismatch":
+            state.nocodb_record_id = "2"
+        elif problem == "missing_ticket":
+            state.libanswers_ticket_id = None
+        else:
+            state.jotform_modified = ""
+        flow.store.save_relationship(state)
+
+    assert flow.poll(now=moment(2024, 1, 1)) == 1
+    assert message in caplog.text
+    flow.send_approval.assert_not_called()
+    flow.libanswers.close_ticket.assert_not_called()
+
+
 def test_excluded_submission_is_not_processed(flow):
     assert flow.poll(excluded_ids={"123"}, now=moment(2024, 1, 1)) == 0
     assert not flow.source.updates

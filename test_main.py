@@ -30,6 +30,20 @@ def isolate_stage_workflow(monkeypatch):
     monkeypatch.setattr(main.StageWorkflow, "poll", lambda self, excluded_ids=(): 0)
 
 
+def test_main_uses_configured_log_level(monkeypatch):
+    import runpy
+
+    monkeypatch.setenv("LOG_LEVEL", "error")
+
+    def check_configuration(**kwargs):
+        assert kwargs["level"] == "ERROR"
+        raise SystemExit
+
+    monkeypatch.setattr(main.logging, "basicConfig", check_configuration)
+    with pytest.raises(SystemExit):
+        runpy.run_module("main", run_name="__main__")
+
+
 UPLOAD = (
     "https://www.jotform.com/uploads/user_name/262945305577163/"
     "6685038722716703962/some_document.docx"
