@@ -40,7 +40,7 @@ services:
         max-file: "3"
     # Same path inside and outside the container: the Docker daemon resolves the bind-mount
     # sources of conversion containers (<work dir>/<job>/{input,output}) on the Docker host.
-    command: ["--jobs-dir", "/jobs", "--work-dir", "${LAUNCHER_WORK_DIR:-/var/lib/ir-converter}"]
+    command: ["--jobs-dir", "/jobs", "--work-dir", "${LAUNCHER_WORK_DIR:-/var/lib/ir-converter}", "--memory", "4g", "--max-concurrent", "1"]
     volumes:
       - "${JOBS_DIR:-./jobs}:/jobs"
       - "${LAUNCHER_WORK_DIR:-/var/lib/ir-converter}:${LAUNCHER_WORK_DIR:-/var/lib/ir-converter}"

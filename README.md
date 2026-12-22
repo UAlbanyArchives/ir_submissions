@@ -323,7 +323,8 @@ Setup: `docker compose --profile build-only build converter`, then `docker compo
 The launcher's work directory (`LAUNCHER_WORK_DIR`, default `/var/lib/ir-converter`) is mounted at the same
 path inside and outside the launcher container. This is required: the Docker daemon resolves the bind-mount
 sources of the conversion containers on the Docker host, so the path must exist there. On Docker Desktop it
-lives inside the Docker VM. Launcher options (`--max-concurrent` (2), `--job-timeout` (240s), `--memory` (2g),
+lives inside the Docker VM. Compose sets `--memory` to `4g` and `--max-concurrent` to `1`; the launcher
+defaults are `2g` and `2` when run without those options. Other launcher options include `--job-timeout` (240s),
 `--cpus` (1.5), `--pids` (256), `--tmp-mib`, `--work-mib`, `--max-output-*`, `--a11y-max-html` (largest HTML
 the accessibility audit accepts; a11y-toolkit's own limit is 3 MB, the default here is 10,000,000 characters),
 `--image`, `--uid/--gid`) can be set by extending the `command` of the `launcher` service.
