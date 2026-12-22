@@ -29,6 +29,7 @@ services:
     read_only: true
     environment:
       LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+      DOCX_MAX_FILE_BYTES: "104857600"  # 100 MiB
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
