@@ -23,7 +23,6 @@ class Config:
     nocodb_api_version: str = "v3"
     smtp_host: str = "localhost"
     mail_from: str = ""
-    ticket_email: str = ""
     sqlite_path: str = ""
 
     @classmethod
@@ -63,6 +62,5 @@ class Config:
             nocodb_api_version=os.environ.get("NOCODB_API_VERSION", "v3").lower(),
             smtp_host=os.environ.get("SMTP_HOST", "localhost"),
             mail_from=os.environ.get("MAIL_FROM", ""),
-            ticket_email=os.environ.get("TICKET_EMAIL", ""),
             sqlite_path=sqlite_path,
         )

@@ -5,3 +5,4 @@ nh3
 python-docx
 a11y-toolkit
 pytest
+tzdata

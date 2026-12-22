@@ -14,7 +14,6 @@ for k, v in {
     "JOTFORM_API_KEY": "k",
     "JOTFORM_FORM_ID": "262945305577163",
     "MAIL_FROM": "a@example.com",
-    "TICKET_EMAIL": "b@example.com",
 }.items():
     os.environ.setdefault(k, v)
 
@@ -24,6 +23,12 @@ from accessibility_report_summary import create_summary
 from integrations import LibAnswersClient, NocoDBClient, PermanentHttpError, request_with_retry
 from mapper import STAFF_MANAGED_FIELDS, map_submitter_and_generated
 from state_store import SyncState, SyncStateStore
+
+
+@pytest.fixture(autouse=True)
+def isolate_stage_workflow(monkeypatch):
+    monkeypatch.setattr(main.StageWorkflow, "poll", lambda self, excluded_ids=(): 0)
+
 
 UPLOAD = (
     "https://www.jotform.com/uploads/user_name/262945305577163/"
@@ -113,8 +118,9 @@ def test_ticket_escapes_summary_markup_but_email_text_keeps_it_readable(monkeypa
     }]})
     report = main.AccessibilityReport("report.json", 85, main.summary_text(summary), tmp_path / "report.docx", True)
     monkeypatch.setattr(main, "_nocodb_client", mock.Mock())
-    ticket = main.ticket_details("99", {}, "3", [report])
+    ticket = main.ticket_details("99", {"Title": "<script>title</script>"}, "3", [report])
     assert "<h1>" not in ticket and "<th>" not in ticket
+    assert "<script>" not in ticket and "&lt;script&gt;" in ticket
     assert "&lt;h1&gt;" in ticket and "&lt;th&gt;" in ticket
     assert "<h1>" in main.report_details([report])
     assert "https://accessibility.psu.edu/microsoftoffice/microsofttableheaders/" in ticket
@@ -471,9 +477,9 @@ def test_fields_in_form_order(saved):
 
 
 def test_files_downloaded_and_converted(saved):
-    assert saved.meta["files"] == ["some_document.docx", "x.md"]
-    assert (saved.folder / "some_document.docx").read_bytes() == b"docx-bytes"
-    saved.convert.assert_called_once_with(saved.folder, "some_document.docx", set(), None)
+    assert saved.meta["files"] == ["v1/some_document.docx", "v1/x.md"]
+    assert (saved.folder / "v1" / "some_document.docx").read_bytes() == b"docx-bytes"
+    saved.convert.assert_called_once_with(saved.folder / "v1", "some_document.docx", set(), None)
 
 
 @pytest.mark.parametrize("value,expected", [
@@ -498,7 +504,7 @@ def test_submission_language_after_upload_is_used_for_html(monkeypatch, tmp_path
     convert = mock.Mock(return_value=[])
     monkeypatch.setattr(main, "convert_docx", convert)
     main.save_submission(submission)
-    convert.assert_called_once_with(tmp_path / submission["id"], "some_document.docx", set(), "en")
+    convert.assert_called_once_with(tmp_path / submission["id"] / "v1", "some_document.docx", set(), "en")
 
 
 def write_pandoc_output(command):
@@ -620,13 +626,13 @@ def test_pdf_conversion_does_not_overwrite_uploaded_pdf(tmp_path, monkeypatch):
     metadata = main.save_submission(submission)
     folder = tmp_path / submission["id"]
 
-    assert (folder / "some_document.pdf").read_bytes() == b"original pdf"
+    assert (folder / "v1" / "some_document.pdf").read_bytes() == b"original pdf"
     generated_pdf = next(name for name in metadata["generated"] if name.endswith(".pdf"))
-    assert generated_pdf != "some_document.pdf"
+    assert generated_pdf == "v2/some_document.pdf"
     assert (folder / generated_pdf).read_bytes() == b"%PDF-1.7\ngenerated"
     updated = main.save_submission(submission)
     assert generated_pdf in updated["generated"]
-    assert (folder / "some_document.pdf").read_bytes() == b"original pdf"
+    assert (folder / "v1" / "some_document.pdf").read_bytes() == b"original pdf"
 
 
 class Response:
@@ -729,22 +735,210 @@ def test_describe_changes_lists_only_differences():
     assert main.describe_changes(old, new_fields) == []
     new_fields["Title"] = "Changed"
     changes = main.describe_changes(old, new_fields)
-    assert len(changes) == 1 and changes[0].endswith("-> Changed") and changes[0].startswith("Title:")
+    assert changes == ["Title"]
     assert main.describe_changes(None, new_fields) == []
 
 
-def test_send_ticket_reply_emails_queue(monkeypatch):
-    monkeypatch.setattr(
-        main, "_nocodb_client", NocoDBClient("https://n.example/nocodb", "t", "pBase", "mTable")
-    )
-    smtp = mock.MagicMock()
-    monkeypatch.setattr(main.smtplib, "SMTP", lambda *a, **k: smtp)
-    main.send_ticket_reply("99", {}, "3", ["Title: a -> b"], "2026-01-01", "a@albany.edu")
-    msg = smtp.__enter__.return_value.send_message.call_args.args[0]
-    assert msg["From"] == "a@albany.edu"
-    assert msg["To"] == main.TICKET_EMAIL
-    assert msg["Subject"] == "Re: IR submission 99"
-    assert "- Title: a -> b" in msg.get_content()
+@pytest.mark.parametrize("retain_old", [True, False])
+def test_upload_revisions_are_versioned_and_only_newest_is_current(monkeypatch, tmp_path, retain_old):
+    submission = dict(SUBMISSION, answers=dict(SUBMISSION["answers"]))
+    old_url = UPLOAD
+    new_url = UPLOAD.replace("some_document.docx", "some_document_corrected.docx")
+    upload = dict(submission["answers"]["33"], answer=[old_url])
+    submission["answers"]["33"] = upload
+    contents = {old_url: b"old", new_url: b"new"}
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main, "retry_jotform_request", lambda method, url, **kwargs: SimpleNamespace(content=contents[url]))
+
+    def convert(folder, name, reserved_pdf_names, language):
+        stem = Path(name).stem
+        generated = [f"{stem}.html", f"{stem}.md", f"{stem}.pdf"]
+        generated += write_accessibility_audit(folder, stem, 100, [])
+        for item in generated[:3]:
+            (folder / item).write_text(stem, encoding="utf-8")
+        return generated
+
+    monkeypatch.setattr(main, "convert_docx", convert)
+    first = main.save_submission(submission)
+    upload["answer"] = [new_url, old_url] if retain_old else [new_url]
+    second = main.save_submission(submission)
+    repeated = main.save_submission(submission)
+    folder = tmp_path / submission["id"]
+
+    assert (folder / "v1" / "some_document.docx").read_bytes() == b"old"
+    assert (folder / "v2" / "some_document_corrected.docx").read_bytes() == b"new"
+    assert first["originals"] == ["v1/some_document.docx"]
+    assert second["originals"] == ["v2/some_document_corrected.docx"]
+    assert repeated["files"] == second["files"]
+    assert not (folder / "v3").exists()
+    attachments = main.attachment_files(folder, second)
+    assert all(len(paths) == 1 and paths[0].parent.name == "v2" for paths in attachments.values())
+    assert len(main.accessibility_reports(folder, second)) == 1
+    assert main.accessibility_summary(folder, second).count("Score:") == 1
+
+
+def test_same_upload_url_with_changed_bytes_creates_new_version(monkeypatch, tmp_path):
+    submission = dict(SUBMISSION, answers=dict(SUBMISSION["answers"]))
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    content = [b"old"]
+    monkeypatch.setattr(main, "retry_jotform_request", lambda *args, **kwargs: SimpleNamespace(content=content[0]))
+    monkeypatch.setattr(main, "convert_docx", lambda *args: [])
+    first = main.save_submission(submission)
+    content[0] = b"new"
+    second = main.save_submission(submission)
+    folder = tmp_path / submission["id"]
+    assert first["originals"] == ["v1/some_document.docx"]
+    assert second["originals"] == ["v2/some_document.docx"]
+    assert (folder / first["originals"][0]).read_bytes() == b"old"
+    assert (folder / second["originals"][0]).read_bytes() == b"new"
+
+
+def test_existing_upload_list_is_archived_oldest_first_and_selection_tracks_removal(monkeypatch, tmp_path):
+    submission = dict(SUBMISSION, answers=dict(SUBMISSION["answers"]))
+    newest = UPLOAD.replace("some_document.docx", "third.docx")
+    middle = UPLOAD.replace("some_document.docx", "second.docx")
+    upload = dict(submission["answers"]["33"], answer=[newest, middle, UPLOAD])
+    submission["answers"]["33"] = upload
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main, "retry_jotform_request", lambda method, url, **kwargs: SimpleNamespace(content=url.encode()))
+    convert = mock.Mock(return_value=[])
+    monkeypatch.setattr(main, "convert_docx", convert)
+    folder = tmp_path / submission["id"]
+
+    metadata = main.save_submission(submission)
+    assert metadata["originals"] == ["v3/third.docx"]
+    assert (folder / "v1" / "some_document.docx").is_file()
+    assert (folder / "v2" / "second.docx").is_file()
+    assert (folder / "v3" / "third.docx").is_file()
+
+    upload["answer"] = [middle, UPLOAD]
+    assert main.save_submission(submission)["originals"] == ["v2/second.docx"]
+    upload["answer"] = []
+    assert main.save_submission(submission)["originals"] == []
+    assert convert.call_count == 3
+    assert not (folder / "v4").exists()
+
+
+def test_existing_flat_files_are_archived_before_removed_upload(monkeypatch, tmp_path):
+    submission = dict(SUBMISSION, answers=dict(SUBMISSION["answers"]))
+    folder = tmp_path / submission["id"]
+    folder.mkdir()
+    (folder / "some_document.docx").write_bytes(b"old")
+    (folder / "some_document.html").write_text("old output", encoding="utf-8")
+    old_metadata = {
+        "fields": {"uploadFiles": {"type": "control_fileupload", "answer": [UPLOAD]}},
+        "originals": ["some_document.docx"], "generated": ["some_document.html"],
+    }
+    (folder / "metadata.yml").write_text(yaml.safe_dump(old_metadata), encoding="utf-8")
+    new_url = UPLOAD.replace("some_document.docx", "corrected.docx")
+    submission["answers"]["33"] = dict(submission["answers"]["33"], answer=[new_url])
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main, "retry_jotform_request", lambda *args, **kwargs: SimpleNamespace(content=b"new"))
+    monkeypatch.setattr(main, "convert_docx", lambda *args: [])
+
+    metadata = main.save_submission(submission)
+
+    assert (folder / "v1" / "some_document.docx").read_bytes() == b"old"
+    assert (folder / "v1" / "some_document.html").read_text(encoding="utf-8") == "old output"
+    assert (folder / "some_document.docx").read_bytes() == b"old"
+    assert metadata["originals"] == ["v2/corrected.docx"]
+
+
+def test_legacy_pdf_with_same_stem_does_not_inherit_docx_outputs(monkeypatch, tmp_path):
+    submission = dict(SUBMISSION, answers=dict(SUBMISSION["answers"]))
+    pdf_url = UPLOAD.replace(".docx", ".pdf")
+    submission["answers"]["33"] = dict(submission["answers"]["33"], answer=[pdf_url, UPLOAD])
+    folder = tmp_path / submission["id"]
+    folder.mkdir()
+    (folder / "some_document.docx").write_bytes(b"docx")
+    (folder / "some_document.pdf").write_bytes(b"original pdf")
+    (folder / "some_document.html").write_text("docx output", encoding="utf-8")
+    (folder / "some_document-converted.pdf").write_bytes(b"generated pdf")
+    old_metadata = {
+        "fields": {"uploadFiles": {"type": "control_fileupload", "answer": [pdf_url, UPLOAD]}},
+        "originals": ["some_document.pdf", "some_document.docx"],
+        "generated": ["some_document.html", "some_document-converted.pdf"],
+    }
+    (folder / "metadata.yml").write_text(yaml.safe_dump(old_metadata), encoding="utf-8")
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main, "retry_jotform_request", lambda method, url, **kwargs: SimpleNamespace(
+        content=b"original pdf" if url == pdf_url else b"docx",
+    ))
+    convert = mock.Mock(return_value=[])
+    monkeypatch.setattr(main, "convert_docx", convert)
+
+    metadata = main.save_submission(submission)
+
+    assert metadata["originals"] == ["v2/some_document.pdf"]
+    assert metadata["generated"] == []
+    assert (folder / "v1" / "some_document-converted.pdf").read_bytes() == b"generated pdf"
+    assert not (folder / "v2" / "some_document.html").exists()
+    convert.assert_not_called()
+
+
+def test_failed_conversion_reuses_incomplete_upload_version(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main, "retry_jotform_request", lambda *args, **kwargs: SimpleNamespace(content=b"docx"))
+    convert = mock.Mock(side_effect=[RuntimeError("unavailable"), []])
+    monkeypatch.setattr(main, "convert_docx", convert)
+    with pytest.raises(RuntimeError, match="unavailable"):
+        main.save_submission(SUBMISSION)
+    metadata = main.save_submission(SUBMISSION)
+    assert metadata["originals"] == ["v1/some_document.docx"]
+    assert not (tmp_path / SUBMISSION["id"] / "v2").exists()
+
+
+def test_failed_version_manifest_creation_does_not_block_retry(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main, "retry_jotform_request", lambda *args, **kwargs: SimpleNamespace(content=b"docx"))
+    monkeypatch.setattr(main, "convert_docx", lambda *args: [])
+    write = main.write_yaml_atomic
+    failing_write = mock.Mock(side_effect=OSError("disk unavailable"))
+    monkeypatch.setattr(main, "write_yaml_atomic", failing_write)
+    with pytest.raises(OSError, match="disk unavailable"):
+        main.save_submission(SUBMISSION)
+    monkeypatch.setattr(main, "write_yaml_atomic", write)
+    assert main.save_submission(SUBMISSION)["originals"] == ["v1/some_document.docx"]
+
+
+def test_poll_replaces_old_outputs_and_clears_missing_summary(monkeypatch, tmp_path):
+    submission = dict(SUBMISSION, answers=dict(SUBMISSION["answers"]), updated_at="2026-10-23 10:00:00")
+    upload = dict(submission["answers"]["33"], answer=[UPLOAD])
+    submission["answers"]["33"] = upload
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main, "fetch_submissions", lambda: [submission])
+    monkeypatch.setattr(main, "retry_jotform_request", lambda method, url, **kwargs: SimpleNamespace(content=url.encode()))
+
+    def convert(folder, name, reserved_pdf_names, language):
+        if name == "some_document.docx":
+            (folder / "some_document.pdf").write_bytes(b"pdf")
+            return ["some_document.pdf"] + write_accessibility_audit(folder, "some_document", 90, [])
+        return []
+
+    monkeypatch.setattr(main, "convert_docx", convert)
+    store = SyncStateStore(str(tmp_path / "sync.sqlite3"))
+    noco, la = mock.Mock(), mock.Mock()
+    noco.find_by_submission_id.return_value = None
+    noco.create_record.return_value = "noco-1"
+    la.create_ticket.return_value = "ticket-1"
+    monkeypatch.setattr(main, "_sync_store", store)
+    monkeypatch.setattr(main, "_nocodb_client", noco)
+    monkeypatch.setattr(main, "_libanswers_client", la)
+    main.poll()
+    assert "Score: 90" in noco.create_record.call_args.args[0]["Accessibility summary"]
+
+    upload["answer"] = [UPLOAD.replace("some_document.docx", "corrected.docx"), UPLOAD]
+    submission["updated_at"] = "2026-10-24 10:00:00"
+    noco.replace_attachments.reset_mock()
+    main.poll()
+
+    assert store.get(submission["id"]).jotform_modified == submission["updated_at"]
+    assert noco.update_record.call_args.args[1]["Accessibility summary"] is None
+    replacements = {call.args[1]: call.args[2] for call in noco.replace_attachments.call_args_list}
+    assert replacements["Original File"] == [tmp_path / submission["id"] / "v2" / "corrected.docx"]
+    assert all(not replacements[field] for field in ("Display HTML", "PDF", "Markdown", "Accessibility report"))
+    assert "Score: 90" not in la.update_ticket_details.call_args.args[1]
+    assert "- Original File" in la.update_ticket_details.call_args.args[1]
 
 
 def test_libanswers_update_fails_when_path_unconfigured():
@@ -775,6 +969,99 @@ def run_poll(monkeypatch, tmp_path, ticket_side_effect):
     return store, noco, la
 
 
+def test_edits_update_existing_ticket_without_email_and_keep_history_on_retry(monkeypatch, tmp_path):
+    store, noco, la = run_poll(monkeypatch, tmp_path, lambda *args: "ticket-1")
+    submission = dict(SUBMISSION, answers=dict(SUBMISSION["answers"]), updated_at="2026-10-24 15:04:05")
+    submission["answers"]["27"] = dict(SUBMISSION["answers"]["27"], answer="First <revision>")
+    monkeypatch.setattr(main, "fetch_submissions", lambda: [submission])
+    smtp = mock.Mock(side_effect=AssertionError("edit replies must not use SMTP"))
+    monkeypatch.setattr(main.smtplib, "SMTP", smtp)
+    la.update_ticket_details.side_effect = [RuntimeError("temporarily unavailable"), None]
+
+    main.poll()
+    assert store.get(submission["id"]).jotform_modified == "2026-10-23 10:00:00"
+    main.poll()
+    assert store.get(submission["id"]).jotform_modified == submission["updated_at"]
+    details = la.update_ticket_details.call_args.args[1]
+    assert la.update_ticket_details.call_args.args[0] == "ticket-1"
+    assert "October 24, 2026 at 3:04 PM" in details
+    assert "- Title" in details
+
+    la.update_ticket_details.side_effect = None
+    submission["updated_at"] = "2026-10-25 16:00:00"
+    submission["answers"]["27"] = dict(submission["answers"]["27"], answer="Second revision")
+    main.poll()
+    details = la.update_ticket_details.call_args.args[1]
+    assert "October 24, 2026 at 3:04 PM" in details
+    assert "October 25, 2026 at 4:00 PM" in details
+    assert details.count("- Title") == 2 and "Second revision" in details
+    assert details.count("<hr>") == 2
+    edits = [item["details"] for item in store.events(submission["id"]) if item["event_type"] == "submission_edited"]
+    assert [item["changed_fields"] for item in edits] == [["Title"], ["Title"]]
+    la.create_ticket.assert_called_once()
+    smtp.assert_not_called()
+
+
+def test_known_edit_without_ticket_reference_does_not_create_ticket(monkeypatch, tmp_path, caplog):
+    store = SyncStateStore(str(tmp_path / "sync.sqlite3"))
+    store.save_relationship(SyncState(
+        jotform_id=SUBMISSION["id"], nocodb_record_id="noco-1",
+        jotform_modified="2026-10-23 10:00:00",
+    ))
+    noco, la = mock.Mock(), mock.Mock()
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main, "_sync_store", store)
+    monkeypatch.setattr(main, "_nocodb_client", noco)
+    monkeypatch.setattr(main, "_libanswers_client", la)
+    monkeypatch.setattr(main, "fetch_submissions", lambda: [dict(SUBMISSION, updated_at="2026-10-24 10:00:00")])
+    main.poll()
+    la.create_ticket.assert_not_called()
+    assert "ticket" in caplog.text.lower()
+    assert store.get(SUBMISSION["id"]).jotform_modified == "2026-10-23 10:00:00"
+
+
+def test_legacy_submission_without_state_does_not_create_duplicate_ticket(monkeypatch, tmp_path, caplog):
+    folder = tmp_path / SUBMISSION["id"]
+    folder.mkdir()
+    (folder / "metadata.yml").write_text(
+        yaml.safe_dump({"created_at": "2026-10-22 14:44:33", "updated_at": "2026-10-23 10:00:00"}),
+        encoding="utf-8",
+    )
+    la = mock.Mock()
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main, "_sync_store", SyncStateStore(str(tmp_path / "sync.sqlite3")))
+    monkeypatch.setattr(main, "_nocodb_client", mock.Mock())
+    monkeypatch.setattr(main, "_libanswers_client", la)
+    monkeypatch.setattr(main, "fetch_submissions", lambda: [dict(SUBMISSION, updated_at="2026-10-24 10:00:00")])
+    main.poll()
+    la.create_ticket.assert_not_called()
+    assert "no stored libanswers ticket reference" in caplog.text.lower()
+
+
+def test_edited_submission_after_uncertain_creation_requires_reconciliation(monkeypatch, tmp_path, caplog):
+    store, _, la = run_poll(monkeypatch, tmp_path, RuntimeError("response lost"))
+    assert store.get(SUBMISSION["id"]).libanswers_ticket_id is None
+    la.create_ticket.side_effect = None
+    monkeypatch.setattr(main, "fetch_submissions", lambda: [dict(SUBMISSION, updated_at="2026-10-24 10:00:00")])
+    main.poll()
+    la.create_ticket.assert_called_once()
+    assert "reconcile the existing ticket" in caplog.text.lower()
+
+
+def test_new_edit_after_ticket_creation_before_first_sync_reuses_ticket(monkeypatch, tmp_path):
+    store, _, la = run_poll(monkeypatch, tmp_path, lambda *args: "ticket-1")
+    state = store.get(SUBMISSION["id"])
+    state.jotform_modified = ""
+    store.save_relationship(state)
+    monkeypatch.setattr(main, "fetch_submissions", lambda: [dict(SUBMISSION, updated_at="2026-10-24 10:00:00")])
+    main.poll()
+
+    la.create_ticket.assert_called_once()
+    assert la.update_ticket_details.call_args.args[0] == "ticket-1"
+    assert "October 24, 2026 at 10:00 AM" in la.update_ticket_details.call_args.args[1]
+    assert store.get(SUBMISSION["id"]).jotform_modified == "2026-10-24 10:00:00"
+
+
 @pytest.mark.parametrize(
     "score,findings",
     [(79, [{"signal": "img_no_alt"}]), (100, [{"signal": "new_accessibility_issue"}])],
@@ -796,7 +1083,6 @@ def test_accessibility_notification_retry_and_edited_submission(monkeypatch, tmp
     monkeypatch.setattr(main, "OUT_DIR", tmp_path)
     monkeypatch.setattr(main, "fetch_submissions", lambda: [sub])
     monkeypatch.setattr(main, "save_submission", lambda _: metadata)
-    monkeypatch.setattr(main, "send_ticket_reply", mock.Mock())
     store = SyncStateStore(str(tmp_path / "sync.sqlite3"))
     noco, la = mock.Mock(), mock.Mock()
     noco.find_by_submission_id.return_value = None
@@ -855,6 +1141,9 @@ def test_accessibility_notification_retry_and_edited_submission(monkeypatch, tmp
     assert smtp.__enter__.return_value.send_message.call_count == 3
     assert store.get(submission_id).jotform_modified == sub["updated_at"]
     assert "was emailed" in la.update_ticket_details.call_args.args[1]
+    assert "<hr>" in la.update_ticket_details.call_args.args[1]
+    assert "October 24, 2026 at 10:00 AM" in la.update_ticket_details.call_args.args[1]
+    la.create_ticket.assert_called_once()
 
 
 def test_missing_source_notification_poll_and_retry(monkeypatch, tmp_path):
@@ -875,7 +1164,6 @@ def test_missing_source_notification_poll_and_retry(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "OUT_DIR", tmp_path)
     monkeypatch.setattr(main, "fetch_submissions", lambda: [sub])
     monkeypatch.setattr(main, "save_submission", lambda _: metadata)
-    monkeypatch.setattr(main, "send_ticket_reply", mock.Mock())
     store = SyncStateStore(str(tmp_path / "sync.sqlite3"))
     noco, la = mock.Mock(), mock.Mock()
     noco.find_by_submission_id.return_value = None
@@ -911,6 +1199,7 @@ def test_missing_source_notification_poll_and_retry(monkeypatch, tmp_path):
 
     metadata["originals"] = ["document.TEX"]
     sub["updated_at"] = "2026-10-24 10:00:00"
+    la.update_ticket_details.side_effect = None
     main.poll()
     assert sent.call_count == 1
     assert store.get(submission_id).jotform_modified == sub["updated_at"]
@@ -937,7 +1226,6 @@ def test_pending_notification_finishes_before_processing_new_edit(monkeypatch, t
     monkeypatch.setattr(main, "OUT_DIR", tmp_path)
     monkeypatch.setattr(main, "fetch_submissions", lambda: [dict(SUBMISSION, updated_at=new_modified)])
     monkeypatch.setattr(main, "save_submission", lambda _: metadata)
-    monkeypatch.setattr(main, "send_ticket_reply", mock.Mock())
     send = mock.Mock()
     monkeypatch.setattr(main, "send_accessibility_notification", send)
     noco, la = mock.Mock(), mock.Mock()
@@ -1048,30 +1336,32 @@ def test_attachment_files_group_by_field(tmp_path):
     }
 
 
-def test_missing_generated_pdf_does_not_clear_existing_pdf_attachment(tmp_path):
+def test_missing_generated_pdf_clears_existing_pdf_attachment(tmp_path):
     (tmp_path / "original.pdf").write_bytes(b"original")
     attachments = main.attachment_files(tmp_path, {
         "originals": ["original.pdf"], "generated": ["missing.pdf"],
     })
-    assert "PDF" not in attachments
+    assert attachments["PDF"] == []
 
 
 def test_poll_uploads_generated_pdf_to_pdf_field(monkeypatch, tmp_path):
     store, noco, _ = run_poll(monkeypatch, tmp_path, "T-1")
-    monkeypatch.setattr(main, "send_ticket_reply", mock.Mock())
 
     def convert(folder, name, reserved_pdf_names, language):
         (folder / "some_document.pdf").write_bytes(b"%PDF-1.7\ngenerated")
         return ["some_document.pdf"]
 
     monkeypatch.setattr(main, "convert_docx", convert)
+    monkeypatch.setattr(main.requests, "get", lambda *args, **kwargs: SimpleNamespace(
+        content=b"changed", status_code=200, raise_for_status=lambda: None,
+    ))
     monkeypatch.setattr(main, "fetch_submissions", lambda: [
         dict(SUBMISSION, updated_at="2026-10-24 10:00:00")
     ])
     main.poll()
 
     noco.replace_attachments.assert_any_call(
-        "noco-1", "PDF", [tmp_path / SUBMISSION["id"] / "some_document.pdf"],
+        "noco-1", "PDF", [tmp_path / SUBMISSION["id"] / "v2" / "some_document.pdf"],
     )
     assert store.get(SUBMISSION["id"]).jotform_modified == "2026-10-24 10:00:00"
 
@@ -1079,49 +1369,37 @@ def test_poll_uploads_generated_pdf_to_pdf_field(monkeypatch, tmp_path):
 def test_status_is_initial_for_new_and_updated_for_edits(monkeypatch, tmp_path):
     store, noco, la = run_poll(monkeypatch, tmp_path, "T-1")
     assert noco.create_record.call_args.args[0]["Status"] == "Inital submission"
-
-    monkeypatch.setattr(main, "send_ticket_reply", mock.Mock())
-    noco.table_id = "mjp62hh84y09xpa"
-    handoff = mock.Mock()
-    handoff.poll.return_value = 0
-    handoff.blocked_ids.return_value = set()
-    monkeypatch.setattr(main, "ApprovalHandoff", mock.Mock(return_value=handoff))
+    assert noco.create_record.call_args.args[0]["Stage"] == "Submission"
     edited = dict(SUBMISSION, updated_at="2026-10-24 10:00:00")
     monkeypatch.setattr(main, "fetch_submissions", lambda: [edited])
     main.poll()
     assert noco.update_record.call_args.args[1]["Status"] == "Updated submission"
-    assert noco.update_record.call_args.args[1]["Approved"] is False
+    assert noco.update_record.call_args.args[1]["Stage"] == "Submission"
 
 
-def test_poll_skips_submissions_with_an_in_progress_handoff(monkeypatch, tmp_path):
+def test_poll_excludes_failed_submissions_from_workflow(monkeypatch, tmp_path):
     store = SyncStateStore(str(tmp_path / "s.sqlite3"))
     noco = mock.Mock()
-    noco.table_id = "mjp62hh84y09xpa"
-    handoff = mock.Mock()
-    handoff.poll.return_value = 0
-    handoff.blocked_ids.return_value = {SUBMISSION["id"]}
-    monkeypatch.setattr(main, "ApprovalHandoff", mock.Mock(return_value=handoff))
+    workflow = mock.Mock()
+    workflow.poll.return_value = 0
+    monkeypatch.setattr(main, "StageWorkflow", mock.Mock(return_value=workflow))
     monkeypatch.setattr(main, "_sync_store", store)
     monkeypatch.setattr(main, "_nocodb_client", noco)
     monkeypatch.setattr(main, "_libanswers_client", mock.Mock())
     monkeypatch.setattr(main, "fetch_submissions", lambda: [SUBMISSION])
-    save = mock.Mock()
-    monkeypatch.setattr(main, "save_submission", save)
+    monkeypatch.setattr(main, "save_submission", mock.Mock(side_effect=RuntimeError("failed")))
 
     main.poll()
 
-    handoff.poll.assert_called_once_with(excluded_ids=set())
-    save.assert_not_called()
+    workflow.poll.assert_called_once_with(excluded_ids={SUBMISSION["id"]})
 
 
-def test_poll_counts_handoff_failures(monkeypatch, tmp_path, caplog):
+def test_poll_counts_workflow_failures(monkeypatch, tmp_path, caplog):
     store = SyncStateStore(str(tmp_path / "s.sqlite3"))
     noco = mock.Mock()
-    noco.table_id = "mjp62hh84y09xpa"
-    handoff = mock.Mock()
-    handoff.poll.return_value = 1
-    handoff.blocked_ids.return_value = set()
-    monkeypatch.setattr(main, "ApprovalHandoff", mock.Mock(return_value=handoff))
+    workflow = mock.Mock()
+    workflow.poll.return_value = 1
+    monkeypatch.setattr(main, "StageWorkflow", mock.Mock(return_value=workflow))
     monkeypatch.setattr(main, "_sync_store", store)
     monkeypatch.setattr(main, "_nocodb_client", noco)
     monkeypatch.setattr(main, "_libanswers_client", mock.Mock())

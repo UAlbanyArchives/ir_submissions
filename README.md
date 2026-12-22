@@ -37,15 +37,16 @@ excluded from synchronization updates.
 
 If NocoDB rejects a select option, the service logs the field and retries with
 that NocoDB value blank. The original Jotform answer remains in the submission's
-`metadata.yml` on disk. The automatic-response status is an exception: if
-NocoDB rejects it, synchronization fails and retries rather than clearing it.
+`metadata.yml` on disk. `Stage`, `Embargo Period`, and the automatic-response
+status are exceptions: if NocoDB rejects them, synchronization fails and
+retries rather than clearing them.
 
 ### Submission event history
 
 `sync.sqlite3` also holds `submission_events`, an append-only log (inserts only;
 triggers reject updates and deletes) of significant events per submission:
 receipt/edits with file hashes, conversion and accessibility audits, NocoDB
-sync and transfer, ticket creation/closure, notifications, Jotform deletion,
+sync and stage changes, ticket creation/closure, notifications, Jotform deletion,
 and failures/recoveries. Events are written in the same transaction as the
 related checkpoint where possible, deduplicated across retries, and kept after
 source records are deleted. Each event has a `basis`: `observed` or `assumed`.
@@ -56,68 +57,71 @@ View a submission's chronological history with:
 
     python state_store.py history <submission_id> [--db path\to\sync.sqlite3]
 
-### Approved submissions
+### Approval, author review, and embargoes
 
-The approval workflow is in `approved_handoff.py`. NocoDB and LibAnswers API
-clients are in `integrations.py`. For the configured source table, the service
-checks approved records before polling Jotform and transfers them to the
-approved table. Set these table IDs with `NOCODB_APPROVAL_SOURCE_TABLE_ID` and
-`NOCODB_METADATA_REVIEW_TABLE_ID`. `NOCODB_TABLE_ID` must match the approval
-source table. Both tables must be in the configured base and the workflow
-requires the v3 API.
+The workflow in `workflow.py` uses the configured `NOCODB_TABLE_ID` and the
+v3 API. Configure these NocoDB fields:
 
-The destination receives matching fields except `Approved` and `Status`.
-Attachments, including staff-added replacements, are downloaded from NocoDB
-and uploaded independently, their SHA-256 hashes and counts are checked per
-field. NocoDB may add suffixes to destination filenames, thus the approval email
-uses the source filenames for the verified content. The package is
-copied and verified under `metadata_review`, then removed from the submission
-directory. Docker Compose persists `./metadata_review` separately from
-`STORAGE_DIR`; outside Compose, set `METADATA_REVIEW_DIR` if it is not the
-`metadata_review` sibling of `OUTPUT_DIR`.
+| Field | Type and values |
+|---|---|
+| Stage | Single select: `Submission`, `Approved`, `Embargoed`, `Published` |
+| Embargo Period | Single select: `6 months`, `1 year`, `2 years`, `permanent`; empty means no embargo |
+| Author Review Release | Date |
+| Embargo Release | Date |
 
-Before moving the package or deleting the source, the service emails the
-submitter that their document is approved. It attaches the current NocoDB
-originals, HTML, and PDF and asks them to report conversion issues within seven
-days. The email uses the verified destination attachments, not older local
-copies. If the submitter's email, an original, HTML, or PDF is missing, or
-sending fails, the handoff remains pending and is retried on later polls.
+New records start in `Submission`. A subsequent Jotform edit returns a record
+to `Submission` for staff review. Staff approve it by setting `Stage` to
+`Approved`. On the first poll that observes approval, the service records that
+day in America/New_York as the initial approval date. It fills an empty author
+review release with approval date plus seven days, and an empty embargo release
+with approval date plus the selected calendar period. Month-end dates are
+clamped to the last day of the destination month. No embargo or a permanent
+embargo has no automatically calculated embargo release.
 
-The metadata-review record's creation timestamp is an approximate start
-for the seven-day period. The creation timestamp does not change if an updated
-email is sent during a retry. The service does not wait seven days before
-continuing the handoff. A crash or connection failure after acceptance but
-before the sent checkpoint could theorectically cause a duplicate email, but is
-unlikely in practice. Previously completed handoffs are not emailed retroactively.
+Existing dates are preserved, including staff extensions. Initialization is
+checkpointed only once per NocoDB record, even if staff later return it to
+`Submission` and reapprove it. If staff clear a required date after
+initialization, the service logs an error instead of recreating it; staff must
+restore the date. Invalid embargo options or dates also fail closed. Keep and
+back up `sync.sqlite3` with the submission files: its checkpoints preserve the
+initial approval date, initialization and notification progress across retries.
+Polling processes sharing the database use a lock to avoid overlapping cycles.
 
-The service deletes the source NocoDB row by ID only after checking
-the destination and package. It then deletes the Jotform submission and closes
-the LibAnswers ticket. It checks Jotform's deletion response code and verifies
-ticket closure; a later retry also recognizes an already-deleted submission.
-A newer Jotform edit clears
-`Approved` and requires another review. The handoff checkpoints are stored in
-the same SQLite database as synchronization state, retain and back up that
-database along with both package directories. Polling processes sharing that
-database use a lock to avoid overlapping cycles.
+At noon America/New_York on the author review release date, an `Approved`
+record changes to `Embargoed` if its embargo is still active, otherwise to
+`Published`. At noon on the embargo release date an `Embargoed` record changes
+to `Published`. A permanent embargo never changes to `Published`
+automatically, even if a release date is present. Polling may perform a change
+after noon if the service was not running at noon. `Published` is a workflow
+status; this service does not itself deposit or publish the document.
 
-Approval polling starts automatically for the configured source table.
+The NocoDB row and its attachments remain in the same table, and the local
+package stays in the submission directory. Approval sends the submitter the
+current NocoDB original, HTML, and PDF files for review. Once the email is
+accepted, the service deletes the Jotform submission and closes the LibAnswers
+ticket, verifying both operations. Missing attachments, email failures, or
+failed cleanup are logged and retried, without intentionally resending an
+unchanged accepted email. Changed email content is sent again. Release
+transitions are not delayed by notification or cleanup failures; staff should
+extend the review date if a delayed email warrants more time. SMTP acceptance
+does not guarantee delivery, and a crash before the sent checkpoint can cause
+a duplicate email. A Jotform edit detected before deletion requires staff
+review again. A submission whose Jotform processing or accessibility
+notification recording failed is excluded from workflow polling until that
+work succeeds, to avoid advancing an out-of-date record.
 
-The service logs failures and retries on later polls. It stops if a destination
-record or package already exists before the handoff, or if approval is revoked.
-If a creation response is lost, the service reuses the matching destination
-record on retry. If the outcome is uncertain and no matching record is found,
-manual reconciliation is needed to avoid creating a duplicate; check both
-tables and retain the SQLite checkpoints.
+Attachments are downloaded from NocoDB, not local copies. Redirects are allowed
+only to the configured NocoDB origin and `https://process.archives.albany.edu`;
+NocoDB credentials are sent only to its own origin. Downloads are checked for
+HTTP errors and incomplete transfers. NocoDB, Jotform, email, and SQLite cannot
+be updated atomically; edits after the final check or lost responses can require
+manual reconciliation.
 
-Attachments are downloaded using the current URLs from NocoDB, not local
-copies. Redirects are allowed only to the configured NocoDB origin and
-`https://process.archives.albany.edu`; NocoDB credentials are sent only to
-the configured NocoDB origin. Downloads are checked for HTTP errors and
-incomplete transfers using available HTTP headers; a NocoDB-reported size is
-not required. Attachment failures leave the source record intact for retry.
-Source checks and deletion are not atomic: edits made after the last check may
-not be copied. Jotform and NocoDB also cannot be updated atomically; an edit
-can require manual recovery.
+Before upgrading an existing deployment, reconcile any unfinished old
+multi-table handoffs and consolidate existing records and packages manually.
+The new workflow does not migrate old destination rows, packages, or handoff
+checkpoints. Configure the fields above and back up the state database before
+starting the new service.
 
 ## API Connections
 
@@ -128,40 +132,44 @@ installed NocoDB API version against the target instance.
 LibAnswers ticket creation uses `POST /api/1.1/ticket/create` (verified) with
 form-encoded `quid`, `pname`, `pemail`, `pquestion`, and `pdetails`.
 
-When a submission is edited, a reply listing the changed fields is emailed to
-`TICKET_EMAIL` (the queue address) with subject `TICKET_REPLY_SUBJECT`
-(default `Re: IR submission {submission_id}`). The LibAnswers API has no reply
-endpoint (`/ticket/{id}/update` only replaces `pdetails`/`pquestion`), so this
-relies on LibAnswers threading the email into the existing ticket.
+Edits update the stored ticket through `POST /api/1.1/ticket/{id}/update`;
+they are not emailed to the queue and do not create a new reply. The ticket's
+details contain the current submission and accessibility summary, followed by
+timestamped edit history separated by horizontal rules. Changed field names
+are recorded for new edits; older history may contain only timestamps.
+Timestamps use Jotform's time without assuming a time zone.
 
-### How LibAnswers threads email replies
-
-LibAnswers appends an inbound email to an existing ticket only when both hold:
-
-1. The subject matches the ticket's subject, including the
-   `[Queue name]` prefix, e.g.
-   `RE: [TEST Electronic Theses & Dissertations (ETDs)] IR submission <id>`
-   (set `TICKET_REPLY_SUBJECT`; `{submission_id}` is substituted). LibAnswers
-   HTML-escapes the queue name in its subjects, so a queue named
-   `Theses & Dissertations` appears in the email header as
-   `Theses &amp; Dissertations`; the setting must use the literal `&amp;`.
-   Copy the subject from the raw headers of the ticket notification email.
-2. The sender is the ticket's patron (the submitter). Mail from any other
-   address creates a new ticket for an "Anon" patron. The `From` header is
-   therefore the submitter's email, while the SMTP envelope sender stays
-   `MAIL_FROM`.
-
-If a reply shows up as a new "Anon" ticket, check the subject and the sender
-address first. The SMTP relay is set with `SMTP_HOST`/`SMTP_PORT`.
+The API replaces `pdetails`, so updates can overwrite staff edits to that text;
+the service reconstructs its edit history from `sync.sqlite3`. It does not
+reconstruct arbitrary ticket text or create separate LibAnswers replies.
+Keep the synchronization database with the submission files. If an existing
+submission has no stored ticket reference, processing stops rather than
+creating another ticket; reconcile the ticket reference before retrying.
+An uncertain initial ticket-creation response can still require manual
+reconciliation to avoid duplicates.
 
 ### NocoDB attachments and accessibility reports
 
-For each new or edited submission, local files are uploaded to NocoDB
+Each distinct uploaded file and its generated outputs are kept in a separate
+`v1`, `v2`, etc. directory under the submission directory. Uploads are
+identified by their Jotform URL and content hash, so changed content at the
+same URL gets a new version. Retries reuse existing versions. Jotform's file
+list is treated as newest first. Only its first upload and that upload's
+outputs are synchronized to NocoDB, regardless of whether older uploads remain
+in the form. If there are multiple upload controls, the first nonempty control
+in form order supplies the current upload.
+
+Existing flat-layout files referenced by `metadata.yml` are copied into version
+directories when the submission is next processed; the flat files are retained.
+Unchanged submissions are not migrated or resynchronized until a later edit.
+Already-overwritten historical files cannot be recovered.
+
+For each new or edited submission, current files are uploaded to NocoDB
 (replacing earlier uploads) via the v3 per-field upload endpoint:
 
 | NocoDB field | Content |
 |---|---|
-| Original File | Files uploaded to Jotform (`.docx`, `.tex`, etc.) |
+| Original File | Most recent file uploaded to Jotform (`.docx`, `.tex`, etc.) |
 | Display HTML | Generated `.html`, sanitized with `nh3` to a static subset (no scripts, styles, forms, embeds, event handlers, or non-web links) |
 | Markdown | Generated `.md`, converted from the sanitized HTML with raw HTML disabled |
 | PDF | DOCX converted to tagged PDF with PDF/UA export enabled |
@@ -169,18 +177,18 @@ For each new or edited submission, local files are uploaded to NocoDB
 | Accessibility summary | `<name>_summary-report.html` contents (rich text) |
 
 PDFs are exported directly from DOCX by LibreOffice. Tagged PDF and PDF/UA
-export options are enabled. If no PDF is generated, existing PDF attachments
-are left unchanged and reflects the original submission.
+export options are enabled. When a current output or summary is unavailable,
+the corresponding NocoDB field is cleared instead of retaining an older version.
 
 The HTML is audited with `a11ytoolkit audit`; the raw result is saved as
 `<name>.json` next to the files, and the docx and summary are built from it by
 `accessibility_report_docx.py` and `accessibility_report_summary.py`.
 The HTML summary omits unmeasured criteria, `no_bypass`, `multi_h1`,
 `heading_quality`, and example locations. It shows the issue, remediation,
-count, and examples when provided by the audit; table-header findings include
+count, and examples when provided by the audit. Table-header findings include
 a link to instructions for fixing headers in Word. The displayed score is the
-original toolkit score, which may still reflect omitted findings; the full DOCX
-report retains them.
+original toolkit score, which may still reflect omitted findings. The full DOCX
+report retains them, but we should probably just omit the score.
 
 For HTML conversion, the submission's Language answer is mapped to a language
 tag and passed to Pandoc. Missing or unrecognized values are not guessed;
@@ -193,15 +201,15 @@ link, and a submitter edit link (`JOTFORM_EDIT_URL_BASE`, default
 
 ### Automatic accessibility response
 
-For new and edited submissions, the ticket includes the score and text of each
-generated accessibility summary. If an audit reports a signal other than
+For new and edited submissions, the ticket includes the score and text of the
+current upload's generated accessibility summary. If an audit reports a signal other than
 `no_bypass`, `multi_h1`, or `heading_quality`, the service emails the
 submitter's Email field.
 The email includes the edit link and summaries and attaches all full
 accessibility reports for the submission. The score does not determine whether
 an email is sent. Automated checks are not a complete accessibility assessment.
 
-If none of the original uploaded files has a `.docx`, `.tex`, `.typ`, or `.md`
+If the current uploaded file does not have a `.docx`, `.tex`, `.typ`, or `.md`
 extension (case-insensitive), a separate email asks the submitter to add one.
 Generated files do not count. This message includes the edit link but no
 accessibility report. These extensions satisfy the source-file requirement;
@@ -211,7 +219,8 @@ After the SMTP relay accepts the email, the service records the notification in
 LibAnswers and sets NocoDB Status to `Auto responded to submitter`. Add that
 exact option to the NocoDB Status field. Recording uses the LibAnswers ticket
 details update API, which **replaces ticket details and can overwrite staff
-edits**. Updates also replace ticket details with the latest summaries.
+edits**. Updates also replace ticket details with the latest summary and
+locally recorded edit history.
 SMTP acceptance is not proof of delivery.
 
 Edit [`templates/accessibility_notification.html`](templates/accessibility_notification.html),
@@ -276,7 +285,7 @@ as before; rejected or failed conversions are logged and skipped as before. App 
 extension point for `.tex`.
 
 ## Tests
-Tests are in `test_main.py` and `test_approved_handoff.py` and use `pytest`. Pandoc, a11ytoolkit, and network calls are mocked, and no environment variables are needed.
+Tests are in `test_main.py`, `test_workflow.py`, and `test_sandbox.py` and use `pytest`. Pandoc, a11ytoolkit, and network calls are mocked, and no environment variables are needed.
 
 ```
 pip install -r requirements.txt

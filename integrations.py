@@ -6,7 +6,7 @@ import re
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlsplit
 
 import requests
 
@@ -265,6 +265,51 @@ class NocoDBClient:
             return f"{self.base_url}/api/v3/data/{self.base_id}/{self.table_id}/records"
         return f"{self.base_url}/api/v2/tables/{self.table_id}/records"
 
+    def iter_records(self):
+        if self.api_version != "v3":
+            raise RuntimeError("The stage workflow requires the NocoDB v3 API")
+        url = self._records_url()
+        original = urlsplit(url)
+        params = {"limit": 100}
+        seen = set()
+        while url:
+            parts = urlsplit(url)
+            if (parts.scheme, parts.netloc, parts.path) != (
+                original.scheme, original.netloc, original.path
+            ) or url in seen:
+                raise RuntimeError("Unsafe or repeated NocoDB pagination URL")
+            seen.add(url)
+            response = request_with_retry(
+                "GET", url, session=self.session, timeout=self.timeout,
+                headers=self._headers(), params=params, allow_redirects=False,
+            )
+            if not 200 <= response.status_code < 300:
+                raise RuntimeError(f"NocoDB API returned HTTP {response.status_code}")
+            payload = response.json()
+            if not isinstance(payload, dict) or not isinstance(payload.get("records"), list):
+                raise RuntimeError("Unexpected NocoDB record list")
+            yield from payload["records"]
+            next_url = payload.get("next")
+            if next_url is not None and not isinstance(next_url, str):
+                raise RuntimeError("Unexpected NocoDB pagination value")
+            url = urljoin(url, next_url) if next_url else None
+            params = None
+
+    def get_record(self, record_id: str):
+        response = request_with_retry(
+            "GET", f"{self._records_url()}/{quote(str(record_id), safe='')}",
+            session=self.session, timeout=self.timeout, headers=self._headers(),
+            allow_redirects=False,
+        )
+        if not 200 <= response.status_code < 300:
+            raise RuntimeError(f"NocoDB API returned HTTP {response.status_code}")
+        payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("fields"), dict):
+            raise RuntimeError("Unexpected NocoDB record response")
+        if payload.get("field_errors"):
+            raise RuntimeError("NocoDB reported errors reading record fields")
+        return payload
+
     def find_by_submission_id(self, submission_id: str) -> Optional[str]:
         params = {"where": f'(Submission ID,eq,{submission_id})', "limit": 1}
         response = request_with_retry(
@@ -301,6 +346,7 @@ class NocoDBClient:
                 column = self._invalid_option_column(exc)
                 if (
                     not (column in fields and fields[column] is not None)
+                    or column in {"Stage", "Embargo Period"}
                     or (column == "Status" and fields[column] == "Auto responded to submitter")
                 ):
                     raise

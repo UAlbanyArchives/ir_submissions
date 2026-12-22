@@ -1,16 +1,15 @@
 services:
   ir_submissions:
+    container_name: ir_submissions
     build: .
     restart: unless-stopped
     env_file: .env
     network_mode: host
     environment:
       OUTPUT_DIR: /data
-      METADATA_REVIEW_DIR: /metadata_review
       CONVERSION_JOBS_DIR: /jobs
     volumes:
       - "${STORAGE_DIR}:/data"
-      - "./metadata_review:/metadata_review"
       - "./templates:/app/templates:ro"
       # Job queue shared with the launcher service. No Docker socket.
       - "${JOBS_DIR:-./jobs}:/jobs"

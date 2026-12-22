@@ -22,7 +22,9 @@ JOTFORM_TO_NOCODB = {
 }
 
 STAFF_MANAGED_FIELDS = {
-    "Approved",
+    "Stage",
+    "Author Review Release",
+    "Embargo Release",
     "Accessibility summary",
     "Accessibility report",
     "Errors",

@@ -6,9 +6,12 @@ import math
 import mimetypes
 import os
 import re
+import shutil
 import smtplib
+import tempfile
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from email.message import EmailMessage
 from html.parser import HTMLParser
 from pathlib import Path
@@ -21,7 +24,7 @@ import pycountry
 import yaml
 
 from config import Config
-from approved_handoff import ApprovalHandoff
+from workflow import StageWorkflow
 from integrations import LibAnswersClient, NocoDBClient, PermanentHttpError
 from mapper import map_submitter_and_generated
 from sandbox_client import run_conversion
@@ -41,7 +44,6 @@ STATUS_INITIAL = "Inital submission"
 STATUS_UPDATED = "Updated submission"
 STATUS_AUTO_RESPONDED = "Auto responded to submitter"
 MAIL_FROM = os.environ["MAIL_FROM"]
-TICKET_EMAIL = os.environ["TICKET_EMAIL"]
 
 log = logging.getLogger("ir_submissions")
 
@@ -128,8 +130,8 @@ def accessibility_reports(folder, metadata):
         if not name.endswith(".json"):
             continue
         path = folder / name
-        summary_name = f"{path.stem}_summary-report.html"
-        report_name = f"{path.stem}-accessibility-report.docx"
+        summary_name = Path(name).with_name(f"{path.stem}_summary-report.html").as_posix()
+        report_name = Path(name).with_name(f"{path.stem}-accessibility-report.docx").as_posix()
         if summary_name not in generated or report_name not in generated:
             raise RuntimeError(f"Incomplete accessibility reports for {name}")
         data = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -424,12 +426,133 @@ def convert_docx(folder, name, reserved_pdf_names=(), language=None):
     )
 
 
+def write_yaml_atomic(path, data):
+    temporary = path.with_name(path.name + ".tmp")
+    with open(temporary, "w", encoding="utf-8") as f:
+        yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False)
+    os.replace(temporary, path)
+
+
+def create_upload_version(folder, number, data):
+    version_folder = folder / f"v{number}"
+    with tempfile.TemporaryDirectory(prefix=".version-", dir=folder) as temporary:
+        staged = Path(temporary) / version_folder.name
+        staged.mkdir()
+        write_yaml_atomic(staged / "version.yml", data)
+        os.rename(staged, version_folder)
+    return version_folder
+
+
+def save_upload_versions(folder, urls, language, previous):
+    """Keep one directory per distinct upload, including incomplete conversion retries."""
+    versions = []
+    for path in folder.iterdir():
+        if path.is_dir() and re.fullmatch(r"v[1-9][0-9]*", path.name):
+            manifest = path / "version.yml"
+            if not manifest.is_file():
+                raise RuntimeError(f"Missing upload version manifest: {manifest}")
+            with open(manifest, encoding="utf-8") as f:
+                data = yaml.safe_load(f)
+            if not isinstance(data, dict):
+                raise RuntimeError(f"Invalid upload version manifest: {manifest}")
+            versions.append((int(path.name[1:]), path, data))
+    versions.sort(key=lambda version: version[0])
+
+    # Preserve pre-versioning files before processing an edit that may have removed them.
+    legacy_urls = {}
+    for field in (previous.get("fields") or {}).values():
+        if field.get("type") == "control_fileupload":
+            value = field.get("answer")
+            for url in value if isinstance(value, list) else [value]:
+                if is_url(url):
+                    legacy_urls[Path(unquote(urlparse(url).path)).name] = url
+    legacy_generated = previous.get("generated") or []
+    legacy_language = language_tag(((previous.get("fields") or {}).get("language") or {}).get("answer"))
+    for name in reversed(previous.get("originals") or []):
+        source = folder / name
+        if Path(name).name != name:
+            continue
+        if name.casefold() in ("version.yml", "version.yml.tmp"):
+            raise ValueError(f"Legacy upload filename conflicts with version metadata: {name}")
+        if not source.is_file():
+            log.warning("Legacy upload no longer exists on disk: %s", source)
+            continue
+        url = legacy_urls.get(name, "")
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        match = next(
+            (item for item in versions
+             if item[2].get("url") == url and item[2].get("sha256") == digest),
+            None,
+        )
+        if match and match[2].get("complete"):
+            continue
+        if match:
+            _, version_folder, data = match
+        else:
+            number = versions[-1][0] + 1 if versions else 1
+            data = {"url": url, "sha256": digest, "original": name, "complete": False}
+            version_folder = create_upload_version(folder, number, data)
+            versions.append((number, version_folder, data))
+        shutil.copyfile(source, version_folder / name)
+        stem = Path(name).stem
+        expected = {
+            f"{stem}.html", f"{stem}.md", f"{stem}.pdf", f"{stem}.json",
+            f"{stem}-accessibility-report.docx", f"{stem}_summary-report.html",
+        }
+        generated = [
+            item for item in legacy_generated
+            if name.lower().endswith(".docx")
+            and (item in expected or re.fullmatch(re.escape(stem) + r"-converted(?:-[0-9]+)?\.pdf", item))
+            and (folder / item).is_file()
+        ]
+        for item in generated:
+            shutil.copyfile(folder / item, version_folder / item)
+        data.update({"generated": generated, "language": legacy_language, "complete": True})
+        write_yaml_atomic(version_folder / "version.yml", data)
+    current = None
+    # Jotform returns the newest file first. Process backwards for chronological folders.
+    for url in reversed(urls):
+        name = Path(unquote(urlparse(url).path)).name
+        if not name or name.casefold() in (".", "..", "version.yml", "version.yml.tmp"):
+            raise ValueError(f"Invalid Jotform upload filename: {url}")
+        response = retry_jotform_request("GET", url, params={"apiKey": API_KEY}, timeout=300)
+        content = response.content
+        digest = hashlib.sha256(content).hexdigest()
+        match = next(
+            (item for item in reversed(versions)
+             if item[2].get("url") == url and item[2].get("sha256") == digest),
+            None,
+        )
+        if match is None:
+            number = versions[-1][0] + 1 if versions else 1
+            data = {"url": url, "sha256": digest, "original": name, "complete": False}
+            version_folder = create_upload_version(folder, number, data)
+            match = (number, version_folder, data)
+            versions.append(match)
+        _, version_folder, data = match
+        source = version_folder / name
+        generated = data.get("generated") or []
+        if (not data.get("complete") or data.get("language") != language
+                or not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != digest
+                or any(not (version_folder / item).is_file() for item in generated)):
+            data["complete"] = False
+            write_yaml_atomic(version_folder / "version.yml", data)
+            source.write_bytes(content)
+            generated = convert_docx(version_folder, name, set(), language) if name.lower().endswith(".docx") else []
+            data.update({"generated": generated, "language": language, "complete": True})
+            write_yaml_atomic(version_folder / "version.yml", data)
+        prefix = version_folder.name
+        original = (Path(prefix) / name).as_posix()
+        generated_paths = [(Path(prefix) / item).as_posix() for item in generated]
+        current = (original, generated_paths)
+    return current
+
+
 def save_submission(sub):
     """Write files and metadata.yml to disk"""
     folder = OUT_DIR / sub["id"]
     folder.mkdir(parents=True, exist_ok=True)
-    fields, files, submitter = {}, [], {}
-    originals, generated = [], []
+    fields, submitter, upload_urls = {}, {}, []
     answers = sorted(
         sub.get("answers", {}).items(), key=lambda kv: int(kv[1].get("order") or 0)
     )
@@ -438,23 +561,6 @@ def save_submission(sub):
          if answer.get("name") == "language" and answer.get("static") != "Yes"),
         None,
     ))
-    previous = load_saved_metadata(sub["id"]) or {}
-    previous_generated = {n.casefold() for n in (previous.get("generated") or [])}
-    reserved_pdf_names = {
-        n.casefold() for n in (previous.get("originals") or []) if n.lower().endswith(".pdf")
-    }
-    reserved_pdf_names.update(
-        p.name.casefold() for p in folder.iterdir()
-        if p.is_file() and p.suffix.lower() == ".pdf" and p.name.casefold() not in previous_generated
-    )
-    for _, answer in answers:
-        if answer.get("type") == "control_fileupload" and answer.get("static") != "Yes":
-            value = answer.get("answer")
-            for url in value if isinstance(value, list) else [value]:
-                if is_url(url):
-                    filename = Path(unquote(urlparse(url).path)).name
-                    if filename.lower().endswith(".pdf"):
-                        reserved_pdf_names.add(filename.casefold())
     for qid, answer in answers:
         if answer.get("type") in LAYOUT_TYPES or answer.get("static") == "Yes":
             continue
@@ -479,23 +585,12 @@ def save_submission(sub):
             submitter["email"] = value
         if answer.get("type") == "control_fileupload":
             for url in value if isinstance(value, list) else [value]:
-                if not is_url(url):
-                    continue
-                name = Path(unquote(urlparse(url).path)).name
-                resp = retry_jotform_request(
-                    "GET",
-                    url,
-                    params={"apiKey": API_KEY},
-                    timeout=300,
-                )
-                (folder / name).write_bytes(resp.content)
-                files.append(name)
-                originals.append(name)
-                if name.lower().endswith(".docx"):
-                    created = convert_docx(folder, name, reserved_pdf_names, language)
-                    files.extend(created)
-                    generated.extend(created)
-                    reserved_pdf_names.update(n.casefold() for n in created if n.lower().endswith(".pdf"))
+                if is_url(url):
+                    upload_urls.append(url)
+    current = save_upload_versions(folder, upload_urls, language, load_saved_metadata(sub["id"]) or {})
+    originals = [current[0]] if current else []
+    generated = current[1] if current else []
+    files = originals + generated
     metadata = {
         "id": sub["id"],
         "form_id": sub.get("form_id", FORM_ID),
@@ -512,19 +607,8 @@ def save_submission(sub):
         "originals": originals,
         "generated": generated,
     }
-    with open(folder / "metadata.yml", "w", encoding="utf-8") as f:
-        yaml.safe_dump(metadata, f, allow_unicode=True, sort_keys=False)
+    write_yaml_atomic(folder / "metadata.yml", metadata)
     return metadata
-
-
-def send_email(metadata):
-    msg = EmailMessage()
-    msg["From"] = MAIL_FROM
-    msg["To"] = TICKET_EMAIL
-    msg["Subject"] = f"New IR submission {metadata['id']}"
-    msg.set_content(yaml.safe_dump(metadata, allow_unicode=True, sort_keys=False))
-    with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=60) as s:
-        s.send_message(msg)
 
 
 def last_modified(sub):
@@ -569,25 +653,28 @@ def sync_nocodb(submission_id, stored_record_id, fields):
         _nocodb_client.update_record(record_id, fields)
         log.info("Existing NocoDB record reused", extra=dict(extra, record_id=record_id))
         return record_id
-    record_id = _nocodb_client.create_record(fields)
+    record_id = _nocodb_client.create_record({**fields, "Stage": fields.get("Stage", "Submission")})
     log.info("NocoDB record created", extra=dict(extra, record_id=record_id))
     return record_id
 
 
-def ticket_details(submission_id, fields, record_id, reports=(), notified=False, missing_source=False):
-    """Build the text of a new LibAnswers ticket."""
+def ticket_details(submission_id, fields, record_id, reports=(), notified=False, missing_source=False, updates=()):
+    """Build the current ticket details and locally recorded edit history."""
+    def safe(value):
+        return html.escape(str(value or ""), quote=True)
+
     lines = [
         "A new repository submission has been received.",
         "",
-        f"Submission ID: {submission_id}",
-        f"Title: {fields.get('Title') or ''}",
-        f"Author: {fields.get('Author Name') or ''}",
-        f"Email: {fields.get('Email') or ''}",
-        f"Document Type: {fields.get('Document Type') or ''}",
-        f"College/School/Department: {fields.get('College/School/Department') or ''}",
+        f"Submission ID: {safe(submission_id)}",
+        f"Title: {safe(fields.get('Title'))}",
+        f"Author: {safe(fields.get('Author Name'))}",
+        f"Email: {safe(fields.get('Email'))}",
+        f"Document Type: {safe(fields.get('Document Type'))}",
+        f"College/School/Department: {safe(fields.get('College/School/Department'))}",
         "",
-        f"View this submission in NocoDB: {_nocodb_client.record_url(record_id)}",
-        f"Edit this submission (for the submitter): {edit_submission_url(submission_id)}",
+        f"View this submission in NocoDB: {safe(_nocodb_client.record_url(record_id))}",
+        f"Edit this submission (for the submitter): {safe(edit_submission_url(submission_id))}",
     ]
     if reports:
         lines.extend(["", html.escape(report_details(reports), quote=False)])
@@ -596,6 +683,9 @@ def ticket_details(submission_id, fields, record_id, reports=(), notified=False,
             "the missing source file" if missing_source else "the accessibility issues"
         )
         lines.extend(["", f"The submitter was emailed about {reason} and asked to resubmit."])
+    for update in updates:
+        lines.extend(["", "<hr>", f"Updated submission: {html.escape(readable_timestamp(update['modified']))}"])
+        lines.extend(f"- {html.escape(name)}" for name in update.get("changed_fields", []))
     return "\n".join(lines)
 
 
@@ -605,42 +695,24 @@ def describe_changes(old_metadata, new_fields):
         return []
     old_fields = map_submitter_and_generated(old_metadata, [])
 
-    def show(value):
-        text = "(empty)" if value in (None, "", []) else str(value)
-        return text if len(text) <= 200 else text[:197] + "..."
-
     return [
-        f"{name}: {show(old_fields.get(name))} -> {show(value)}"
+        name
         for name, value in new_fields.items()
         if old_fields.get(name) != value
     ]
 
 
-def send_ticket_reply(submission_id, fields, record_id, changes, modified, sender_email=None):
-    """Email a reply to the LibAnswers queue so the edit is documented on the ticket.
-
-    LibAnswers only threads a reply into the ticket when it comes from the ticket's
-    patron (the submitter), so the From header uses their address. The SMTP envelope
-    sender stays MAIL_FROM so the relay sees a sender it is configured for.
-    """
-    subject = os.environ.get("TICKET_REPLY_SUBJECT", "Re: IR submission {submission_id}").format(
-        submission_id=submission_id
-    )
-    lines = [
-        f"Jotform submission {submission_id} was edited by the submitter ({modified}).",
-        "",
-        "Changes:" if changes else "No field-level changes were detected.",
-        *[f"- {change}" for change in changes],
-        "",
-        f"View this submission in NocoDB: {_nocodb_client.record_url(record_id)}",
-    ]
-    msg = EmailMessage()
-    msg["From"] = sender_email or MAIL_FROM
-    msg["To"] = TICKET_EMAIL
-    msg["Subject"] = subject
-    msg.set_content("\n".join(lines))
-    with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=60) as s:
-        s.send_message(msg, from_addr=MAIL_FROM)
+def readable_timestamp(modified):
+    try:
+        timestamp = datetime.fromisoformat(modified.replace("Z", "+00:00"))
+        readable = f"{timestamp.strftime('%B')} {timestamp.day}, {timestamp.year}"
+        if "T" in modified or " " in modified:
+            readable += " at " + timestamp.strftime("%I:%M %p").lstrip("0")
+            if timestamp.tzinfo:
+                readable += f" {timestamp.strftime('%z')}"
+    except ValueError:
+        readable = modified
+    return readable
 
 
 def load_saved_metadata(submission_id):
@@ -667,14 +739,12 @@ def attachment_files(folder, metadata):
         "Markdown": existing(n for n in generated if n.lower().endswith(".md")),
         "Accessibility report": existing(n for n in generated if n.lower().endswith(".docx")),
     }
-    pdfs = existing(n for n in generated if n.lower().endswith(".pdf"))
-    if pdfs:
-        attachments["PDF"] = pdfs
+    attachments["PDF"] = existing(n for n in generated if n.lower().endswith(".pdf"))
     return attachments
 
 
 def accessibility_summary(folder, metadata):
-    """Combined html of the generated summary reports, or None when there are none."""
+    """HTML of the current upload's summary, or None when there is none."""
     parts = [
         (folder / n).read_text(encoding="utf-8")
         for n in (metadata.get("generated") or [])
@@ -759,25 +829,9 @@ def _poll():
                 extra={"jotform_submission_id": submission_id},
             )
 
-    handed_off = set()
-    approval_table = os.environ.get("NOCODB_APPROVAL_SOURCE_TABLE_ID", "mjp62hh84y09xpa")
-    if _nocodb_client.table_id == approval_table:
-        handoff = ApprovalHandoff(
-            _nocodb_client, _libanswers_client, _sync_store, OUT_DIR,
-            Path(os.environ.get("METADATA_REVIEW_DIR", str(OUT_DIR.parent / "metadata_review"))),
-            os.environ.get("NOCODB_METADATA_REVIEW_TABLE_ID", "mgc9balyfapjovr"),
-            API_URL, API_KEY, send_approval_notification,
-        )
-        try:
-            counts["failed"] += handoff.poll(excluded_ids=pending_failures)
-            handed_off = handoff.blocked_ids()
-        except Exception:
-            log.exception("Approval polling failed; skipping submission synchronization")
-            return
-
     for sub in fetch_submissions():
         submission_id = str(sub["id"])
-        if sub.get("status") == "DELETED" or submission_id in pending_failures or submission_id in handed_off:
+        if sub.get("status") == "DELETED" or submission_id in pending_failures:
             continue
         modified = last_modified(sub)
         state = _sync_store.get(submission_id)
@@ -789,8 +843,27 @@ def _poll():
             log.info("Submission skipped as unchanged", extra={"jotform_submission_id": submission_id})
             continue
 
-        is_new = kind == "new" or not (state and state.jotform_modified)
         try:
+            prior_events = _sync_store.events(submission_id)
+            is_new = kind == "new" or not (state and state.jotform_modified)
+            if is_new and state and state.libanswers_ticket_id and any(
+                item["event_type"] == "submission_received"
+                and item["details"].get("modified") != modified
+                for item in prior_events
+            ):
+                is_new = False
+            if not (state and state.libanswers_ticket_id) and (
+                (state and state.jotform_modified)
+                or any(item["event_type"] == "ticket_created" for item in prior_events)
+                or any(item["event_type"] == "submission_received"
+                       and item["details"].get("modified") != modified for item in prior_events)
+                or (state is None and on_disk is not None
+                    and not any(item["event_type"] == "submission_received" for item in prior_events))
+            ):
+                raise RuntimeError(
+                    f"Existing submission {submission_id} has no stored LibAnswers ticket reference; "
+                    "reconcile the existing ticket before retrying"
+                )
             previous_metadata = load_saved_metadata(submission_id)
             metadata = save_submission(sub)
             log.info(
@@ -800,9 +873,19 @@ def _poll():
 
             local_files = metadata.get("files") or []
             folder = OUT_DIR / submission_id
+            fields = map_submitter_and_generated(metadata, local_files)
+            changes = describe_changes(previous_metadata, fields)
+            if previous_metadata and previous_metadata.get("originals") != metadata.get("originals"):
+                changes.append("Original File")
+            receipt_details = {
+                "modified": modified,
+                "files": file_hashes(folder, metadata.get("originals") or []),
+            }
+            if not is_new:
+                receipt_details["changed_fields"] = changes
             history = [event(
                 "submission_received" if is_new else "submission_edited",
-                {"modified": modified, "files": file_hashes(folder, metadata.get("originals") or [])},
+                receipt_details,
                 dedupe_key=modified,
             )]
             if metadata.get("generated"):
@@ -812,13 +895,14 @@ def _poll():
                     dedupe_key=modified,
                 ))
             _sync_store.record_event(submission_id, *history)
-            fields = map_submitter_and_generated(metadata, local_files)
+            updates = [
+                item["details"] for item in _sync_store.events(submission_id)
+                if item["event_type"] == "submission_edited" and item["details"].get("modified")
+            ]
             if (
-                _nocodb_client.table_id == approval_table and state
-                and state.jotform_modified and modified > state.jotform_modified
+                state and state.jotform_modified and modified > state.jotform_modified
             ):
-                fields["Approved"] = False
-            changes = describe_changes(previous_metadata, fields)
+                fields["Stage"] = "Submission"
             reports = accessibility_reports(folder, metadata)
             missing_source = missing_source_file(metadata)
             needs_notification = missing_source or any(report.failed for report in reports)
@@ -839,8 +923,7 @@ def _poll():
                 else STATUS_INITIAL if is_new else STATUS_UPDATED
             )
             summary_html = accessibility_summary(folder, metadata)
-            if summary_html:
-                fields["Accessibility summary"] = summary_html
+            fields["Accessibility summary"] = summary_html
             # NocoDB is the system of record, so it is synchronized first and its
             # ID is persisted before any LibAnswers call is attempted.
             record_id = sync_nocodb(submission_id, state.nocodb_record_id if state else None, fields)
@@ -882,25 +965,10 @@ def _poll():
                     "LibAnswers ticket created",
                     extra={"jotform_submission_id": submission_id, "ticket_id": ticket_id},
                 )
-            elif not is_new and not _sync_store.has_step(submission_id, modified, "edit_reply_sent"):
-                submitter = metadata.get("submitter") or {}
-                sender = str(fields.get("Email") or submitter.get("email") or "") or None
-                send_ticket_reply(submission_id, fields, record_id, changes, modified, sender)
-                _sync_store.mark_step(submission_id, modified, "edit_reply_sent", [event(
-                    "edit_reply_smtp_accepted",
-                    {"ticket_id": ticket_id, "modified": modified, "delivery_confirmed": False},
-                    dedupe_key=modified,
-                )])
-                log.info(
-                    "LibAnswers reply emailed",
-                    extra={"jotform_submission_id": submission_id, "ticket_id": ticket_id},
-                )
-
             if not _sync_store.has_step(submission_id, modified, "ticket_prepared"):
-                if reports:
-                    _libanswers_client.update_ticket_details(
-                        ticket_id, ticket_details(submission_id, fields, record_id, reports)
-                    )
+                _libanswers_client.update_ticket_details(
+                    ticket_id, ticket_details(submission_id, fields, record_id, reports, updates=updates)
+                )
                 _sync_store.mark_step(submission_id, modified, "ticket_prepared")
 
             if needs_notification or notification_sent:
@@ -909,7 +977,7 @@ def _poll():
                         submission_id, modified, ticket_id, record_id,
                         ticket_details(
                             submission_id, fields, record_id, reports,
-                            notified=True, missing_source=missing_source,
+                            notified=True, missing_source=missing_source, updates=updates,
                         ),
                     )
                     send_accessibility_notification(
@@ -937,11 +1005,22 @@ def _poll():
             )
         except Exception as exc:
             counts["failed"] += 1
+            pending_failures.add(submission_id)
             _sync_store.record_failure(submission_id, "submission_processing_failed", exc)
             log.exception(
                 "Failed processing submission",
                 extra={"jotform_submission_id": submission_id},
             )
+
+    workflow = StageWorkflow(
+        _nocodb_client, _libanswers_client, _sync_store,
+        API_URL, API_KEY, send_approval_notification,
+    )
+    try:
+        counts["failed"] += workflow.poll(excluded_ids=pending_failures)
+    except Exception:
+        counts["failed"] += 1
+        log.exception("Approval polling failed")
 
     log.info(
         "Poll cycle completed",
