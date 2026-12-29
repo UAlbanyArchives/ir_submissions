@@ -60,8 +60,9 @@ author too little time. See [Approval, author review, and embargoes](#approval-a
 ## Use
 1. Set the environment variables in an `.env` file. `.env.example` contains the
    supported names and safe placeholders.
-2. Build the converter image: `docker compose --profile build-only build converter`.
-3. `docker compose up -d --build` (starts the app and the conversion launcher).
+2. Run `make build` to build all images, including the converter, without starting
+   any services. Without Make, run `docker compose --profile build-only build`.
+3. Run `docker compose up -d` to start the app and the conversion launcher.
 
 ## Configuration
 
@@ -386,7 +387,8 @@ $JOBS_DIR/incoming/<id>/{source,job.json}   written by the app
 $JOBS_DIR/results/<id>/{status.json,files/} written by the launcher
 ```
 
-Setup: `docker compose --profile build-only build converter`, then `docker compose up -d --build`.
+Setup: `make build`, then `docker compose up -d`. To build only the converter image,
+run `docker compose --profile build-only build converter`.
 
 The launcher's work directory (`LAUNCHER_WORK_DIR`, default `/var/lib/ir-converter`) is mounted at the same
 path inside and outside the launcher container. This is required: the Docker daemon resolves the bind-mount
