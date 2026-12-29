@@ -20,6 +20,10 @@ EASTERN = ZoneInfo("America/New_York")
 PERIOD_MONTHS = {"6 months": 6, "1 year": 12, "2 years": 24}
 ATTACHMENT_HOST = ("https", "process.archives.albany.edu", 443)
 APPROVAL_STEP = "approval"
+SUBMISSION_STAGE = "1-Submission"
+APPROVED_STAGE = "2-Approved"
+EMBARGOED_STAGE = "3-Embargoed"
+PUBLISHED_STAGE = "4-Published"
 
 
 def release_date(value, field):
@@ -193,7 +197,7 @@ class StageWorkflow:
         if updates:
             self.source.update_record(record_id, updates)
             current = self.source.get_record(record_id)["fields"]
-            if current.get("Stage") != "Approved":
+            if current.get("Stage") != APPROVED_STAGE:
                 raise RuntimeError("Approval changed while initializing release dates")
             for name in updates:
                 release_date(current.get(name), name)
@@ -201,19 +205,19 @@ class StageWorkflow:
 
     def _transition(self, record_id, fields, now):
         stage = fields.get("Stage")
-        if stage not in ("Approved", "Embargoed"):
+        if stage not in (APPROVED_STAGE, EMBARGOED_STAGE):
             return
         period = period_value(fields)
-        if stage == "Approved":
+        if stage == APPROVED_STAGE:
             if not released(fields.get("Author Review Release"), "Author Review Release", now):
                 return
         if period == "permanent":
-            target = "Embargoed"
+            target = EMBARGOED_STAGE
         elif period:
-            target = ("Published" if released(fields.get("Embargo Release"), "Embargo Release", now)
-                      else "Embargoed")
+            target = (PUBLISHED_STAGE if released(fields.get("Embargo Release"), "Embargo Release", now)
+                      else EMBARGOED_STAGE)
         else:
-            target = "Published"
+            target = PUBLISHED_STAGE
         if target != stage:
             self.source.update_record(record_id, {"Stage": target})
             if self.source.get_record(record_id)["fields"].get("Stage") != target:
@@ -273,9 +277,9 @@ class StageWorkflow:
                         dedupe_key=f"{record_id}:{version}:{digest}",
                     ))
                 current = self.source.get_record(record_id)["fields"]
-                if current.get("Stage") not in ("Approved", "Embargoed", "Published"):
+                if current.get("Stage") not in (APPROVED_STAGE, EMBARGOED_STAGE, PUBLISHED_STAGE):
                     raise RuntimeError("Approval changed before Jotform deletion")
-                if (current.get("Stage") == "Approved"
+                if (current.get("Stage") == APPROVED_STAGE
                         or not released(current.get("Author Review Release"), "Author Review Release", now)):
                     return
                 current_warnings = self.conversion_warnings(submission_id, version)
@@ -288,7 +292,7 @@ class StageWorkflow:
                     raise RuntimeError("Jotform submission changed before deletion")
                 if submission.get("status") != "DELETED":
                     current = self.source.get_record(record_id)["fields"]
-                    if (current.get("Stage") not in ("Embargoed", "Published")
+                    if (current.get("Stage") not in (EMBARGOED_STAGE, PUBLISHED_STAGE)
                             or not released(current.get("Author Review Release"), "Author Review Release", now)):
                         raise RuntimeError("Author review is not complete before Jotform deletion")
                     result = self._jotform_request("DELETE", submission_id).json()
@@ -328,11 +332,13 @@ class StageWorkflow:
             if not isinstance(fields, dict) or record.get("field_errors"):
                 raise RuntimeError("Unexpected NocoDB record fields")
             submission_id = str(fields.get("Submission ID") or "")
-            if submission_id in excluded_ids or fields.get("Stage") not in ("Approved", "Embargoed", "Published"):
+            if submission_id in excluded_ids or fields.get("Stage") not in (
+                APPROVED_STAGE, EMBARGOED_STAGE, PUBLISHED_STAGE
+            ):
                 continue
             try:
                 fields = self.source.get_record(record_id)["fields"]
-                if fields.get("Stage") == "Approved":
+                if fields.get("Stage") == APPROVED_STAGE:
                     self._initialize(record_id, fields, now)
                     fields = self.source.get_record(record_id)["fields"]
                 self._finish_approval(record_id, fields, now)
@@ -340,8 +346,8 @@ class StageWorkflow:
                 previous_stage = fields.get("Stage")
                 self._transition(record_id, fields, now)
                 fields = self.source.get_record(record_id)["fields"]
-                if (previous_stage == "Approved"
-                        and fields.get("Stage") in ("Embargoed", "Published")):
+                if (previous_stage == APPROVED_STAGE
+                        and fields.get("Stage") in (EMBARGOED_STAGE, PUBLISHED_STAGE)):
                     self._finish_approval(record_id, fields, now)
                 self.store.record_recovery(submission_id, "approval_workflow_recovered")
             except Exception as exc:

@@ -4,6 +4,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends pandoc libreoff
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY conversion.py docx_validation.py converter_job.py accessibility_report_docx.py accessibility_report_summary.py ./
+COPY conversion.py docx_validation.py converter_job.py filenames.py accessibility_report_docx.py accessibility_report_summary.py ./
 USER 10001:10001
 ENTRYPOINT ["python", "-u", "/app/converter_job.py"]

@@ -165,6 +165,15 @@ def test_metadata_cannot_influence_command(tmp_path):
     assert "evil" not in " ".join(launcher.docker_command("a" * 32, "/i", "/o", cfg))
 
 
+def test_safe_filename_limit_is_in_utf8_bytes():
+    assert launcher.safe_name("a" * 250 + ".docx", ".docx")
+    assert launcher.safe_name("é" * 125 + ".docx", ".docx")
+    with pytest.raises(launcher.JobRejected, match="Unsafe file name"):
+        launcher.safe_name("é" * 126 + ".docx", ".docx")
+    with pytest.raises(launcher.JobRejected, match="Unsafe file name"):
+        launcher.safe_name("\ud800.docx", ".docx")
+
+
 @pytest.mark.parametrize("spec", [
     {"format": "docx", "name": "../x.docx"},
     {"format": "docx", "name": "x.txt"},

@@ -19,8 +19,10 @@ for k, v in {
     os.environ.setdefault(k, v)
 
 import conversion
+import launcher
 import main
 from accessibility_report_summary import create_summary
+from filenames import generated_stem
 from integrations import LibAnswersClient, NocoDBClient, PermanentHttpError, request_with_retry
 from mapper import STAFF_MANAGED_FIELDS, map_submitter_and_generated
 from state_store import SyncState, SyncStateStore
@@ -1018,6 +1020,79 @@ def test_accessibility_report_creation_failure_is_saved(tmp_path, monkeypatch):
     assert "paper.json" not in result
 
 
+@pytest.mark.parametrize("name", [
+    "A._Athens_Dissertation_Student_Codes_of_Conduct_Institutional_Isomorphism_and_"
+    "Restorative_Justice_Practice_and_Implementation_in_the_State_University_of_New_York_"
+    "SUNY_System_2_.docx",
+    "é" * 125 + ".docx",
+])
+def test_long_generated_names_match_accessibility_reports(tmp_path, monkeypatch, name):
+    folder = Path("\\\\?\\" + str(tmp_path)) if os.name == "nt" else tmp_path
+    stem = generated_stem(name)
+    assert len(stem.encode("utf-8")) <= 174
+    assert stem == generated_stem(name)
+    assert generated_stem(name[:-5] + "x.docx") != stem
+    assert launcher.safe_name(name, ".docx") == name
+
+    def run(command, **kwargs):
+        if command[0] == "pandoc":
+            write_pandoc_output(command)
+        elif "--convert-to" in command:
+            output_dir = Path(command[command.index("--outdir") + 1])
+            (output_dir / f"{Path(name).stem}.pdf").write_bytes(b"%PDF-1.7\nresult")
+        else:
+            return subprocess.CompletedProcess(command, 0, stdout='{"score": 100, "findings": []}', stderr="")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(conversion.subprocess, "run", run)
+    created = conversion.convert_docx(folder, name)
+    assert created == [
+        f"{stem}.html", f"{stem}.json", f"{stem}-accessibility-report.docx",
+        f"{stem}_summary-report.html", f"{stem}.md", f"{stem}.pdf",
+    ]
+    assert all(launcher.safe_name(item) and (folder / item).is_file() for item in created)
+    metadata = {"originals": [name], "generated": created}
+    assert main.accessibility_failures(folder, metadata) == []
+    assert len(main.accessibility_reports(folder, metadata)) == 1
+
+
+def test_accessibility_audit_omits_embedded_images_but_preserves_questions(tmp_path, monkeypatch):
+    from docx import Document
+
+    image = "data:image/png;base64," + "A" * 1_000_000
+    audit = {
+        "score": 80,
+        "findings": [{"signal": "img_no_alt", "count": 1, "examples": [image]}],
+        "questions": [{
+            "criterion": "1.4.5", "signal": "image_no_text",
+            "selector": "p:nth-of-type(802)>img", "src": image,
+            "question": f"Image {image} should be reviewed.",
+            "accessible_name": "A graph",
+        }],
+        "reference": "https://example.org/image.png",
+    }
+    output = json.dumps(audit)
+    monkeypatch.setattr(
+        conversion.subprocess, "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, stdout=output, stderr=""),
+    )
+
+    created = conversion.check_accessibility(tmp_path, "paper.html")
+    assert created == ["paper.json", "paper-accessibility-report.docx", "paper_summary-report.html"]
+    path = tmp_path / "paper.json"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert path.stat().st_size < 5000
+    assert saved["score"] == 80
+    assert saved["findings"][0]["count"] == 1
+    assert saved["findings"][0]["examples"] == ["[embedded image data omitted]"]
+    assert saved["questions"][0]["question"] == "Image [embedded image data omitted] should be reviewed."
+    assert saved["questions"][0]["accessible_name"] == "A graph"
+    assert saved["reference"] == audit["reference"]
+    text = "\n".join(p.text for p in Document(tmp_path / created[1]).paragraphs)
+    assert "p:nth-of-type(802)>img" in text
+    assert "Image [embedded image data omitted] should be reviewed." in text
+
+
 def test_accessibility_report_omits_embedded_image_data(tmp_path):
     from docx import Document
     from accessibility_report_docx import create_report
@@ -1904,12 +1979,12 @@ def test_poll_uploads_generated_pdf_to_pdf_field(monkeypatch, tmp_path):
 def test_status_is_initial_for_new_and_updated_for_edits(monkeypatch, tmp_path):
     store, noco, la = run_poll(monkeypatch, tmp_path, "T-1")
     assert noco.create_record.call_args.args[0]["Status"] == "Inital submission"
-    assert noco.create_record.call_args.args[0]["Stage"] == "Submission"
+    assert noco.create_record.call_args.args[0]["Stage"] == "1-Submission"
     edited = dict(SUBMISSION, updated_at="2026-10-24 10:00:00")
     monkeypatch.setattr(main, "fetch_submissions", lambda: [edited])
     main.poll()
     assert noco.update_record.call_args.args[1]["Status"] == "Updated submission"
-    assert noco.update_record.call_args.args[1]["Stage"] == "Submission"
+    assert noco.update_record.call_args.args[1]["Stage"] == "1-Submission"
 
 
 def test_poll_excludes_failed_submissions_from_workflow(monkeypatch, tmp_path):

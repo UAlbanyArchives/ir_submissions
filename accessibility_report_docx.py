@@ -7,6 +7,9 @@ from docx.enum.text import WD_BREAK
 from docx.shared import Inches, Pt
 
 
+OMITTED_IMAGE = "[embedded image data omitted]"
+
+
 SEVERITY_ORDER = {
     "high": 0,
     "medium": 1,
@@ -187,7 +190,9 @@ def add_manual_review_summary(document, questions):
                 or item.get("selector")
                 or "Element not identified"
             )
-            if isinstance(source, str) and source.lower().startswith("data:"):
+            if isinstance(source, str) and (
+                source.lower().startswith("data:") or source == OMITTED_IMAGE
+            ):
                 source = item.get("selector") or "Embedded image (data omitted)"
             add_bullet(document, source)
 

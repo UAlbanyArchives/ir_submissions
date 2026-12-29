@@ -44,7 +44,7 @@ class FakeNoco:
 @pytest.fixture
 def flow(tmp_path, monkeypatch):
     fields = {
-        "Submission ID": "123", "Stage": "Approved", "Embargo Period": None,
+        "Submission ID": "123", "Stage": "2-Approved", "Embargo Period": None,
         "Author Review Release": None, "Embargo Release": None,
         "Email": "author@example.com", "Author Name": "Author",
         "Original File": [{"title": "a.docx", "url": "/original"}],
@@ -86,7 +86,7 @@ def test_initial_approval_dates_and_single_table_side_effects(flow, period, expe
     fields = flow.source.row["fields"]
     assert fields["Author Review Release"] == "2024-02-07"
     assert fields["Embargo Release"] == expected
-    assert fields["Stage"] == "Approved"
+    assert fields["Stage"] == "2-Approved"
     assert flow.send_approval.call_count == 1
     assert "Original File" not in flow.send_approval.call_args.args[2]
     flow.libanswers.close_ticket.assert_not_called()
@@ -112,16 +112,26 @@ def test_review_extension_and_noon_transition_survive_polling(flow):
     fields = flow.source.row["fields"]
     fields["Author Review Release"] = "2024-03-15"
     assert flow.poll(now=moment(2024, 3, 15, 11, 59)) == 0
-    assert fields["Stage"] == "Approved"
+    assert fields["Stage"] == "2-Approved"
     assert fields["Author Review Release"] == "2024-03-15"
     assert not flow.store.has_step("nocodb:1", "2026-01-01", "jotform_deleted")
     assert flow.poll(now=moment(2024, 3, 15)) == 0
-    assert fields["Stage"] == "Published"
+    assert fields["Stage"] == "4-Published"
+    transitions = [item["details"] for item in flow.store.events("123")
+                   if item["event_type"] == "nocodb_stage_changed"]
+    assert transitions == [{"record_id": "1", "from": "2-Approved", "to": "4-Published"}]
     assert flow.store.has_step("nocodb:1", "2026-01-01", "jotform_deleted")
     flow.libanswers.close_ticket.assert_called_once_with("ticket")
     updates = list(flow.source.updates)
     assert flow.poll(now=moment(2024, 3, 16)) == 0
     assert flow.source.updates == updates
+
+
+def test_submission_stage_does_not_start_approval(flow):
+    flow.source.row["fields"]["Stage"] = "1-Submission"
+    assert flow.poll(now=moment(2024, 1, 1)) == 0
+    assert not flow.source.updates
+    flow.send_approval.assert_not_called()
 
 
 def test_embargo_transitions_use_local_noon_across_dst(flow):
@@ -130,19 +140,19 @@ def test_embargo_transitions_use_local_noon_across_dst(flow):
     assert flow.poll(now=moment(2024, 8, 3)) == 0
     assert fields["Embargo Release"] == "2025-02-03"
     assert flow.poll(now=moment(2024, 8, 10, 11, 59)) == 0
-    assert fields["Stage"] == "Approved"
+    assert fields["Stage"] == "2-Approved"
     assert flow.poll(now=moment(2024, 8, 10)) == 0
-    assert fields["Stage"] == "Embargoed"
+    assert fields["Stage"] == "3-Embargoed"
     assert flow.store.has_step("nocodb:1", "2026-01-01", "jotform_deleted")
     assert flow.poll(now=moment(2025, 2, 3, 11, 59)) == 0
-    assert fields["Stage"] == "Embargoed"
+    assert fields["Stage"] == "3-Embargoed"
     assert flow.poll(now=moment(2025, 2, 3)) == 0
-    assert fields["Stage"] == "Published"
+    assert fields["Stage"] == "4-Published"
 
 
 def test_manually_advanced_stage_keeps_jotform_until_review_date(flow):
     assert flow.poll(now=moment(2024, 1, 1)) == 0
-    flow.source.row["fields"]["Stage"] = "Published"
+    flow.source.row["fields"]["Stage"] = "4-Published"
     assert flow.poll(now=moment(2024, 1, 7)) == 0
     assert not flow.store.has_step("nocodb:1", "2026-01-01", "jotform_deleted")
     assert flow.poll(now=moment(2024, 1, 8)) == 0
@@ -155,7 +165,7 @@ def test_jotform_edit_during_review_prevents_cleanup(flow, monkeypatch):
         "status": "ACTIVE", "updated_at": "2026-01-02",
     })
     assert flow.poll(now=moment(2024, 1, 8)) == 1
-    assert flow.source.row["fields"]["Stage"] == "Approved"
+    assert flow.source.row["fields"]["Stage"] == "2-Approved"
     assert not flow.store.has_step("nocodb:1", "2026-01-01", "jotform_deleted")
     flow.libanswers.close_ticket.assert_not_called()
 
@@ -188,7 +198,7 @@ def test_expired_embargo_publishes_directly_after_extended_review(flow):
     assert flow.poll(now=moment(2024, 1, 1)) == 0
     fields["Author Review Release"] = "2024-08-01"
     assert flow.poll(now=moment(2024, 8, 1)) == 0
-    assert fields["Stage"] == "Published"
+    assert fields["Stage"] == "4-Published"
 
 
 def test_permanent_never_publishes_even_with_release_date(flow):
@@ -196,9 +206,9 @@ def test_permanent_never_publishes_even_with_release_date(flow):
     fields.update({"Embargo Period": "permanent", "Embargo Release": "2024-01-01"})
     assert flow.poll(now=moment(2024, 1, 1)) == 0
     assert flow.poll(now=moment(2024, 1, 8)) == 0
-    assert fields["Stage"] == "Embargoed"
+    assert fields["Stage"] == "3-Embargoed"
     assert flow.poll(now=moment(2030, 1, 1)) == 0
-    assert fields["Stage"] == "Embargoed"
+    assert fields["Stage"] == "3-Embargoed"
 
 
 def test_existing_dates_are_preserved_and_cleared_date_is_not_reinitialized(flow):
@@ -237,33 +247,33 @@ def test_unconfirmed_stage_write_is_not_reported_as_transition(flow, monkeypatch
     assert flow.poll(now=moment(2024, 1, 1)) == 0
     monkeypatch.setattr(flow.source, "update_record", lambda record_id, fields: None)
     assert flow.poll(now=moment(2024, 1, 8)) == 1
-    assert flow.source.row["fields"]["Stage"] == "Approved"
+    assert flow.source.row["fields"]["Stage"] == "2-Approved"
     assert not [item for item in flow.store.events("123") if item["event_type"] == "nocodb_stage_changed"]
 
 
 @pytest.mark.parametrize("period", ["unknown", "5 years"])
 def test_invalid_embargo_never_publishes(flow, period):
     fields = flow.source.row["fields"]
-    fields.update({"Stage": "Embargoed", "Embargo Period": period, "Embargo Release": "2020-01-01"})
+    fields.update({"Stage": "3-Embargoed", "Embargo Period": period, "Embargo Release": "2020-01-01"})
     assert flow.poll(now=moment(2026, 1, 1)) == 1
-    assert fields["Stage"] == "Embargoed"
+    assert fields["Stage"] == "3-Embargoed"
 
 
 @pytest.mark.parametrize("value", [None, "2024-01-01T12:00:00Z", "20240101", "invalid"])
 def test_invalid_release_date_does_not_publish(flow, value):
     fields = flow.source.row["fields"]
-    fields.update({"Stage": "Embargoed", "Embargo Period": "1 year", "Embargo Release": value})
+    fields.update({"Stage": "3-Embargoed", "Embargo Period": "1 year", "Embargo Release": value})
     assert flow.poll(now=moment(2026, 1, 1)) == 1
-    assert fields["Stage"] == "Embargoed"
+    assert fields["Stage"] == "3-Embargoed"
 
 
 def test_email_failure_delays_due_transition_and_is_retried(flow):
     flow.send_approval.side_effect = [RuntimeError("SMTP unavailable"), RuntimeError("SMTP unavailable"), None]
     assert flow.poll(now=moment(2024, 1, 1)) == 1
     assert flow.poll(now=moment(2024, 1, 8)) == 1
-    assert flow.source.row["fields"]["Stage"] == "Approved"
+    assert flow.source.row["fields"]["Stage"] == "2-Approved"
     assert flow.poll(now=moment(2024, 1, 9)) == 0
-    assert flow.source.row["fields"]["Stage"] == "Published"
+    assert flow.source.row["fields"]["Stage"] == "4-Published"
     assert flow.send_approval.call_count == 3
     flow.libanswers.close_ticket.assert_called_once()
 

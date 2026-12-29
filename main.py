@@ -24,7 +24,8 @@ import pycountry
 import yaml
 
 from config import Config
-from workflow import StageWorkflow
+from filenames import generated_stem
+from workflow import SUBMISSION_STAGE, StageWorkflow
 from integrations import LibAnswersClient, NocoDBClient, PermanentHttpError
 from logging_config import log_level
 from mapper import get_field_answer, map_submitter_and_generated
@@ -688,7 +689,7 @@ def sync_nocodb(submission_id, stored_record_id, fields, conversion_diagnostics=
         update(record_id)
         log.info("Existing NocoDB record reused", extra=dict(extra, record_id=record_id))
         return record_id
-    new_fields = {**fields, "Stage": fields.get("Stage", "Submission")}
+    new_fields = {**fields, "Stage": fields.get("Stage", SUBMISSION_STAGE)}
     if conversion_diagnostics:
         new_fields["Errors"] = conversion_diagnostics
     record_id = _nocodb_client.create_record(new_fields)
@@ -807,7 +808,11 @@ def accessibility_failures(folder, metadata):
         path = Path(original)
         if path.suffix.lower() != ".docx":
             continue
-        if path.with_suffix(".json").as_posix() in generated:
+        audit_names = {
+            path.with_suffix(".json").as_posix(),
+            path.with_name(f"{generated_stem(path.name)}.json").as_posix(),
+        }
+        if audit_names & generated:
             continue
         message = f"Accessibility report was not generated for {original}; manual review is required."
         diagnostics = conversion_diagnostics(folder, {
@@ -990,7 +995,7 @@ def _poll():
             if (
                 state and state.jotform_modified and modified > state.jotform_modified
             ):
-                fields["Stage"] = "Submission"
+                fields["Stage"] = SUBMISSION_STAGE
             audit_failures = accessibility_failures(folder, metadata)
             reports = accessibility_reports(folder, metadata, audit_failures)
             missing_source = missing_source_file(metadata)

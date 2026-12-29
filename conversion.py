@@ -15,8 +15,9 @@ from pathlib import Path
 
 import nh3
 
-from accessibility_report_docx import create_report
+from accessibility_report_docx import OMITTED_IMAGE, create_report
 from accessibility_report_summary import create_summary
+from filenames import generated_stem
 
 log = logging.getLogger("ir_submissions")
 
@@ -254,8 +255,9 @@ def convert_docx(folder, name, reserved_pdf_names=(), language=None, title=None)
         warnings.append(message)
         log.warning("%s", message)
 
-    html_out = Path(name).with_suffix(".html").name
-    md_out = Path(name).with_suffix(".md").name
+    stem = generated_stem(name)
+    html_out = f"{stem}.html"
+    md_out = f"{stem}.md"
     for fmt, out in (("html", html_out), ("gfm-raw_html", md_out)):
         try:
             if fmt == "html":
@@ -308,7 +310,6 @@ def convert_docx(folder, name, reserved_pdf_names=(), language=None, title=None)
             except AccessibilityAuditError as exc:
                 warn(f"Accessibility report was not generated for {name}: {exc}")
 
-    stem = Path(name).stem
     pdf_name = f"{stem}.pdf"
     suffix = 0
     while pdf_name.casefold() in reserved_pdf_names:
@@ -337,7 +338,7 @@ def convert_docx(folder, name, reserved_pdf_names=(), language=None, title=None)
                 str((folder / name).resolve()),
             ]
             subprocess.run(command, check=True, capture_output=True, text=True, timeout=900)
-            output = temp_path / f"{stem}.pdf"
+            output = temp_path / f"{Path(name).stem}.pdf"
             with output.open("rb") as pdf:
                 if pdf.read(5) != b"%PDF-":
                     raise ValueError("LibreOffice did not produce a valid PDF header")
@@ -356,6 +357,7 @@ def convert_docx(folder, name, reserved_pdf_names=(), language=None, title=None)
 
 
 DEFAULT_A11Y_MAX_HTML = 100_000_000
+EMBEDDED_IMAGE = re.compile(r"data:image/[a-z0-9.+-]+;base64,[a-z0-9+/=]+", re.IGNORECASE)
 A11Y_LAUNCH = (
     "import sys; from a11y_toolkit import a11yaudit; a11yaudit.MAX_HTML = int(sys.argv[1]); "
     "from a11y_toolkit.a11y import main; sys.exit(main(sys.argv[2:]))"
@@ -364,6 +366,17 @@ A11Y_LAUNCH = (
 
 class AccessibilityAuditError(RuntimeError):
     """The audit or its report files could not be generated."""
+
+
+def omit_embedded_images(value):
+    """Remove embedded image payloads without removing audit findings or locations."""
+    if isinstance(value, str):
+        return EMBEDDED_IMAGE.sub(OMITTED_IMAGE, value)
+    if isinstance(value, list):
+        return [omit_embedded_images(item) for item in value]
+    if isinstance(value, dict):
+        return {key: omit_embedded_images(item) for key, item in value.items()}
+    return value
 
 
 def check_accessibility(folder, html_name):
@@ -404,6 +417,7 @@ def check_accessibility(folder, html_name):
         for item in findings
     ):
         raise AccessibilityAuditError(f"Invalid accessibility findings for {html_name}")
+    data = omit_embedded_images(data)
     audit_name = f"{stem}.json"
     docx_name = f"{stem}-accessibility-report.docx"
     summary_name = f"{stem}_summary-report.html"

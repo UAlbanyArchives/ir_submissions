@@ -13,7 +13,7 @@ NocoDB is the staff workspace for tracking a submission, LibAnswers is used for
 the related support ticket and communication.
 
 1. **Submit.** The author completes the Jotform and uploads their work. The
-   service saves the submission locally, creates a NocoDB record in the **Submission**
+   service saves the submission locally, creates a NocoDB record in the **1-Submission**
    stage, and opens a LibAnswers ticket.
 2. **Check accessibility.** For a Word `.docx` file, the service creates HTML
    and PDF versions and runs an automated accessibility check. Summary reports
@@ -26,11 +26,11 @@ the related support ticket and communication.
    calculated after approval.
 3. **Revise and review.** The author can use the Jotform edit link to update
    the submission. The service updates the existing record and ticket, keeps
-   uploaded file versions, and returns an edited record to **Submission** for
+   uploaded file versions, and returns an edited record to **1-Submission** for
    staff review. The ticket in LibAnswers updated for each updated submission.
    Staff review the updated metadata, files, and accessibility results before
    deciding whether to approve.
-4. **Approve and notify.** Staff set the NocoDB **Stage** to **Approved**.
+4. **Approve and notify.** Staff set the NocoDB **Stage** to **2-Approved**.
    When the service first observes approval, it sets a review date seven days
    later if one has not already been entered. It emails the author the current
    HTML and PDF files, conversion warnings, and a Jotform edit link to view the
@@ -41,14 +41,14 @@ the related support ticket and communication.
 5. **Observe review and embargo dates.** Staff can extend the author review
    date in NocoDB before the document is published. For testing you can set the
    Author Review Release date in NocoDB to a past date. Once the review date is
-   reached, the stage changes to **Embargoed** if an embargo is still in effect,
-   or to **Published** if not. A time-limited embargo starts from the approval
-   date. When the embargo date ends, the stage changes to **Published**. A permanent
+   reached, the stage changes to **3-Embargoed** if an embargo is still in effect,
+   or to **4-Published** if not. A time-limited embargo starts from the approval
+   date. When the embargo date ends, the stage changes to **4-Published**. A permanent
    embargo does not end automatically. Changes happen at or after noon Eastern on
    the embargo or author release dates. After the review date and transition to
-   **Embargoed** or **Published**, the service deletes the Jotform submission
+   **3-Embargoed** or **4-Published**, the service deletes the Jotform submission
    and closes the LibAnswers ticket.
-6. **Published** doesn't currently do anything, but it will build the access and
+6. **4-Published** doesn't currently do anything, but it will build the access and
    preservation packages according to a spec. A separate index service will index
    published records in Blacklight for discovery and display.
 
@@ -173,14 +173,14 @@ v3 API. Configure these NocoDB fields:
 
 | Field | Type and values |
 |---|---|
-| Stage | Single select: `Submission`, `Approved`, `Embargoed`, `Published` |
+| Stage | Single select: `1-Submission`, `2-Approved`, `3-Embargoed`, `4-Published` |
 | Embargo Period | Single select: `6 months`, `1 year`, `2 years`, `permanent`; empty means no embargo |
 | Author Review Release | Date |
 | Embargo Release | Date |
 
-New records start in `Submission`. A subsequent Jotform edit returns a record
-to `Submission` for staff review. Staff approve it by setting `Stage` to
-`Approved`. On the first poll that observes approval, the service records that
+New records start in `1-Submission`. A subsequent Jotform edit returns a record
+to `1-Submission` for staff review. Staff approve it by setting `Stage` to
+`2-Approved`. On the first poll that observes approval, the service records that
 day in America/New_York as the initial approval date. It fills an empty author
 review release with approval date plus seven days, and an empty embargo release
 with approval date plus the selected calendar period. Month-end dates are
@@ -189,19 +189,19 @@ embargo has no automatically calculated embargo release.
 
 Existing dates are preserved, including staff extensions. Initialization is
 checkpointed only once per NocoDB record, even if staff later return it to
-`Submission` and reapprove it. If staff clear a required date after
+`1-Submission` and reapprove it. If staff clear a required date after
 initialization, the service logs an error instead of recreating it; staff must
 restore the date. Invalid embargo options or dates also fail closed. Keep and
 back up `sync.sqlite3` with the submission files: its checkpoints preserve the
 initial approval date, initialization and notification progress across retries.
 Polling processes sharing the database use a lock to avoid overlapping cycles.
 
-At noon America/New_York on the author review release date, an `Approved`
-record changes to `Embargoed` if its embargo is still active, otherwise to
-`Published`. At noon on the embargo release date an `Embargoed` record changes
-to `Published`. A permanent embargo never changes to `Published`
+At noon America/New_York on the author review release date, an `2-Approved`
+record changes to `3-Embargoed` if its embargo is still active, otherwise to
+`4-Published`. At noon on the embargo release date an `3-Embargoed` record changes
+to `4-Published`. A permanent embargo never changes to `4-Published`
 automatically, even if a release date is present. Polling may perform a change
-after noon if the service was not running at noon. `Published` is a workflow
+after noon if the service was not running at noon. `4-Published` is a workflow
 status; this service does not itself deposit or publish the document.
 
 The NocoDB row and its attachments remain in the same table, and the local
@@ -209,12 +209,12 @@ package stays in the submission directory. Approval sends the submitter the
 current NocoDB HTML and PDF files, current conversion warnings, and a Jotform
 edit link to view the original or resubmit. The original is not attached but is
 available though Jotform. After the review release date has passed and the stage
-is `Embargoed` or `Published`, the service deletes the Jotform submission and
+is `3-Embargoed` or `4-Published`, the service deletes the Jotform submission and
 closes the LibAnswers ticket, verifying both operations. Manually advancing the
 stage does not bypass the review date for Jotform cleanup. Missing attachments,
 email failures, or failed cleanup are logged and retried, without intentionally
 resending an unchanged accepted email. Changed email content is sent again. An
-approval notification failure prevents the transition out of `Approved`, but
+approval notification failure prevents the transition out of `2-Approved`, but
 does not automatically extend the review date. Staff should extend it if a
 delayed email warrants more time. SMTP acceptance does not guarantee delivery,
 and a crash before the sent checkpoint can cause a duplicate email. A Jotform
@@ -307,9 +307,15 @@ generated from the sanitized HTML, retaining embedded raster images and SVG
 graphics as data URLs. Image data is temporarily replaced with short
 placeholders during the Pandoc Markdown conversion to reduce memory use.
 
-The HTML is audited with `a11ytoolkit audit`; the raw result is saved as
+Long input names use a shortened, deterministically identified stem for generated
+files so that report suffixes fit filesystem and launcher limits. The original
+upload name is unchanged.
+
+The HTML is audited with `a11ytoolkit audit`; the result is saved as
 `<name>.json` next to the files, and the docx and summary are built from it by
 `accessibility_report_docx.py` and `accessibility_report_summary.py`.
+Embedded image data URLs are replaced with a placeholder in audit results;
+questions, selectors, findings, and other audit data are retained.
 The HTML summary omits unmeasured criteria, `no_bypass`, `multi_h1`,
 `heading_quality`, and example locations. It shows the issue, remediation,
 count, and examples when provided by the audit. Table-header findings include
@@ -427,8 +433,8 @@ directory. They are appended to the NocoDB `Errors` field, retaining
 existing notes and earlier diagnostics. Retries do not duplicate identical
 entries. These diagnostics do not themselves trigger an author email right now.
 Partial conversions are not automatically retried, use the launcher logs for
-other converter warnings. The DOCX report omits embedded image data from manual
-review examples. The raw JSON retains the complete audit.
+other converter warnings. The saved JSON and DOCX report omit embedded image
+data while retaining audit findings and manual-review questions.
 
 ## Tests
 Tests are in `test_main.py`, `test_workflow.py`, and `test_sandbox.py` and use `pytest`. Pandoc, a11ytoolkit, and network calls are mocked, and no environment variables are needed.

@@ -27,7 +27,7 @@ log = logging.getLogger("ir_launcher")
 
 LABEL = "ir-submissions.converter=1"
 JOB_ID = re.compile(r"^[0-9a-f]{32}$")
-SAFE_NAME = re.compile(r"^[^/\\\x00-\x1f\x7f]{1,200}$")
+SAFE_NAME = re.compile(r"[^/\\\x00-\x1f\x7f]{1,255}")
 LANGUAGE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,3}$")
 FORMATS = {"docx": ".docx"}  # a future "tex" entry adds a validator and a worker command
 MAX_SPEC_BYTES = 64 * 1024
@@ -40,9 +40,14 @@ class JobRejected(Exception):
 
 
 def safe_name(value, suffix=None):
-    if (not isinstance(value, str) or not SAFE_NAME.match(value) or value in (".", "..")
+    if (not isinstance(value, str) or not SAFE_NAME.fullmatch(value) or value in (".", "..")
             or (suffix and not value.lower().endswith(suffix))):
         raise JobRejected("Unsafe file name")
+    try:
+        if len(value.encode("utf-8")) > 255:
+            raise JobRejected("Unsafe file name")
+    except UnicodeEncodeError:
+        raise JobRejected("Unsafe file name") from None
     return value
 
 
