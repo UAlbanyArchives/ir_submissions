@@ -346,7 +346,7 @@ class NocoDBClient:
                 column = self._invalid_option_column(exc)
                 if (
                     not (column in fields and fields[column] is not None)
-                    or column in {"Stage", "Embargo Period"}
+                    or column in {"Stage", "Embargo Period", "Errors"}
                     or (column == "Status" and fields[column] == "Auto responded to submitter")
                 ):
                     raise

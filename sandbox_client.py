@@ -40,13 +40,13 @@ def _launcher_alive(jobs_dir):
         return False
 
 
-def run_conversion(folder, name, reserved_pdf_names=(), language=None, *,
-                   jobs_dir, wait_seconds=900, poll_interval=0.5):
+def run_conversion(folder, name, reserved_pdf_names=(), language=None, title=None, *,
+                   jobs_dir, wait_seconds=2700, poll_interval=0.5):
     """Convert folder/name in a sandbox and return the created filenames.
 
-    Document-level failures (rejected, failed, timed out) are logged and yield no
-    files, like a failed conversion always has. Infrastructure failures raise
-    ConversionUnavailable so the normal poll retry handles them.
+    Document-level failures (rejected, failed, timed out) are logged and saved as
+    conversion warnings. Infrastructure failures raise ConversionUnavailable so
+    the normal poll retry handles them.
     """
     jobs_dir = Path(jobs_dir)
     source = Path(folder) / name
@@ -65,7 +65,7 @@ def run_conversion(folder, name, reserved_pdf_names=(), language=None, *,
         temporary.mkdir(parents=True, mode=0o755)
         shutil.copyfile(source, temporary / "source")
         (temporary / "job.json").write_text(json.dumps({
-            "format": "docx", "name": name, "language": language,
+            "format": "docx", "name": name, "language": language, "title": title,
             "reserved_pdf_names": sorted(reserved_pdf_names),
         }), encoding="utf-8")
         os.rename(temporary, job_dir)
@@ -77,8 +77,11 @@ def run_conversion(folder, name, reserved_pdf_names=(), language=None, *,
         if status["status"] == "unavailable":
             raise ConversionUnavailable(status.get("message") or "Conversion is unavailable")
         if status["status"] != "ok":
-            log.warning("Conversion %s for %s: %s", status["status"], name, status.get("message"))
-            return []
+            message = f"Conversion {status['status']} for {name}: {status.get('message') or 'No details provided'}"
+            log.warning("%s", message)
+            warning_name = "conversion-warnings.txt"
+            (Path(folder) / warning_name).write_text(message + "\n", encoding="utf-8")
+            return [warning_name]
         if status.get("message"):
             log.warning("Conversion warning for %s: %s", name, status["message"])
         return _install_outputs(result_dir / "files", status["created"], Path(folder))

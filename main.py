@@ -27,7 +27,7 @@ from config import Config
 from workflow import StageWorkflow
 from integrations import LibAnswersClient, NocoDBClient, PermanentHttpError
 from logging_config import log_level
-from mapper import map_submitter_and_generated
+from mapper import get_field_answer, map_submitter_and_generated
 from sandbox_client import run_conversion
 from state_store import SyncState, SyncStateStore, event
 from accessibility_report_summary import IGNORED_SIGNALS
@@ -123,40 +123,49 @@ def missing_source_file(metadata):
     )
 
 
-def accessibility_reports(folder, metadata):
+def accessibility_reports(folder, metadata, audit_failures=None):
     """Read each generated audit and its matching summary and full report."""
     reports = []
     generated = set(metadata.get("generated") or [])
     for name in sorted(generated):
         if not name.endswith(".json"):
             continue
-        path = folder / name
-        summary_name = Path(name).with_name(f"{path.stem}_summary-report.html").as_posix()
-        report_name = Path(name).with_name(f"{path.stem}-accessibility-report.docx").as_posix()
-        if summary_name not in generated or report_name not in generated:
-            raise RuntimeError(f"Incomplete accessibility reports for {name}")
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-        score = data.get("score")
-        if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score) or not 0 <= score <= 100:
-            log.warning("Invalid or missing accessibility score in %s", name)
-            score = None
-        findings = data.get("findings")
-        if not isinstance(findings, list) or not all(
-            isinstance(item, dict)
-            and isinstance(item.get("signal"), str)
-            and item["signal"].strip()
-            for item in findings
-        ):
-            raise ValueError(f"Invalid accessibility findings in {name}")
-        summary_path = folder / summary_name
-        attachment = folder / report_name
-        summary = summary_path.read_text(encoding="utf-8")
-        if not summary.strip() or not attachment.is_file():
-            raise RuntimeError(f"Incomplete accessibility reports for {name}")
-        failed = any(item["signal"] not in IGNORED_SIGNALS for item in findings)
-        reports.append(AccessibilityReport(
-            name, score, summary_text(summary), attachment, failed, summary.strip()
-        ))
+        try:
+            path = folder / name
+            summary_name = Path(name).with_name(f"{path.stem}_summary-report.html").as_posix()
+            report_name = Path(name).with_name(f"{path.stem}-accessibility-report.docx").as_posix()
+            if summary_name not in generated or report_name not in generated:
+                raise RuntimeError(f"Incomplete accessibility reports for {name}")
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                raise ValueError(f"Invalid accessibility audit in {name}")
+            score = data.get("score")
+            if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score) or not 0 <= score <= 100:
+                log.warning("Invalid or missing accessibility score in %s", name)
+                score = None
+            findings = data.get("findings")
+            if not isinstance(findings, list) or not all(
+                isinstance(item, dict)
+                and isinstance(item.get("signal"), str)
+                and item["signal"].strip()
+                for item in findings
+            ):
+                raise ValueError(f"Invalid accessibility findings in {name}")
+            summary_path = folder / summary_name
+            attachment = folder / report_name
+            summary = summary_path.read_text(encoding="utf-8")
+            if not summary.strip() or not attachment.is_file():
+                raise RuntimeError(f"Incomplete accessibility reports for {name}")
+            failed = any(item["signal"] not in IGNORED_SIGNALS for item in findings)
+            reports.append(AccessibilityReport(
+                name, score, summary_text(summary), attachment, failed, summary.strip()
+            ))
+        except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
+            if audit_failures is None:
+                raise
+            message = f"Accessibility report was not generated or is invalid for {name}; manual review is required. {exc}"
+            log.warning("%s", message)
+            audit_failures.append(message)
     return reports
 
 
@@ -418,12 +427,12 @@ def language_tag(value):
     return "-".join([code, *parts[1:]])
 
 
-def convert_docx(folder, name, reserved_pdf_names=(), language=None):
+def convert_docx(folder, name, reserved_pdf_names=(), language=None, title=None):
     """Convert in a sandboxed container via the host launcher; return created filenames."""
     return run_conversion(
-        folder, name, reserved_pdf_names, language,
+        folder, name, reserved_pdf_names, language, title,
         jobs_dir=os.environ.get("CONVERSION_JOBS_DIR", "/jobs"),
-        wait_seconds=int(os.environ.get("CONVERSION_WAIT_SECONDS", "900")),
+        wait_seconds=int(os.environ.get("CONVERSION_WAIT_SECONDS", "2700")),
     )
 
 
@@ -444,7 +453,7 @@ def create_upload_version(folder, number, data):
     return version_folder
 
 
-def save_upload_versions(folder, urls, language, previous):
+def save_upload_versions(folder, urls, language, title, previous):
     """Keep one directory per distinct upload, including incomplete conversion retries."""
     versions = []
     for path in folder.iterdir():
@@ -533,14 +542,14 @@ def save_upload_versions(folder, urls, language, previous):
         _, version_folder, data = match
         source = version_folder / name
         generated = data.get("generated") or []
-        if (not data.get("complete") or data.get("language") != language
+        if (not data.get("complete") or data.get("language") != language or data.get("title") != title
                 or not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != digest
                 or any(not (version_folder / item).is_file() for item in generated)):
             data["complete"] = False
             write_yaml_atomic(version_folder / "version.yml", data)
             source.write_bytes(content)
-            generated = convert_docx(version_folder, name, set(), language) if name.lower().endswith(".docx") else []
-            data.update({"generated": generated, "language": language, "complete": True})
+            generated = convert_docx(version_folder, name, set(), language, title) if name.lower().endswith(".docx") else []
+            data.update({"generated": generated, "language": language, "title": title, "complete": True})
             write_yaml_atomic(version_folder / "version.yml", data)
         prefix = version_folder.name
         original = (Path(prefix) / name).as_posix()
@@ -588,7 +597,10 @@ def save_submission(sub):
             for url in value if isinstance(value, list) else [value]:
                 if is_url(url):
                     upload_urls.append(url)
-    current = save_upload_versions(folder, upload_urls, language, load_saved_metadata(sub["id"]) or {})
+    title = get_field_answer({"fields": fields}, "title") or get_field_answer({"fields": fields}, "Title")
+    if title is not None and not isinstance(title, str):
+        raise ValueError("Submission title must be text")
+    current = save_upload_versions(folder, upload_urls, language, title, load_saved_metadata(sub["id"]) or {})
     originals = [current[0]] if current else []
     generated = current[1] if current else []
     files = originals + generated
@@ -633,12 +645,26 @@ def submission_kind(state, on_disk_modified, jotform_modified):
     return "updated"
 
 
-def sync_nocodb(submission_id, stored_record_id, fields):
+def sync_nocodb(submission_id, stored_record_id, fields, conversion_diagnostics=""):
     """Update the NocoDB record for a submission, or create it; returns the record ID."""
     extra = {"jotform_submission_id": submission_id}
+
+    def update(record_id):
+        updates = dict(fields)
+        if conversion_diagnostics:
+            current = _nocodb_client.get_record(record_id)["fields"]
+            if "Errors" not in current or (
+                current["Errors"] is not None and not isinstance(current["Errors"], str)
+            ):
+                raise RuntimeError("NocoDB response has a missing or invalid Errors field")
+            existing = current["Errors"] or ""
+            if conversion_diagnostics not in existing:
+                updates["Errors"] = "\n\n".join(part for part in (existing, conversion_diagnostics) if part)
+        _nocodb_client.update_record(record_id, updates)
+
     if stored_record_id:
         try:
-            _nocodb_client.update_record(stored_record_id, fields)
+            update(stored_record_id)
             log.info("NocoDB record updated", extra=dict(extra, record_id=stored_record_id))
             return stored_record_id
         except PermanentHttpError as exc:
@@ -651,15 +677,19 @@ def sync_nocodb(submission_id, stored_record_id, fields):
             )
     record_id = _nocodb_client.find_by_submission_id(submission_id)
     if record_id:
-        _nocodb_client.update_record(record_id, fields)
+        update(record_id)
         log.info("Existing NocoDB record reused", extra=dict(extra, record_id=record_id))
         return record_id
-    record_id = _nocodb_client.create_record({**fields, "Stage": fields.get("Stage", "Submission")})
+    new_fields = {**fields, "Stage": fields.get("Stage", "Submission")}
+    if conversion_diagnostics:
+        new_fields["Errors"] = conversion_diagnostics
+    record_id = _nocodb_client.create_record(new_fields)
     log.info("NocoDB record created", extra=dict(extra, record_id=record_id))
     return record_id
 
 
-def ticket_details(submission_id, fields, record_id, reports=(), notified=False, missing_source=False, updates=()):
+def ticket_details(submission_id, fields, record_id, reports=(), notified=False, missing_source=False, updates=(),
+                   audit_failures=()):
     """Build the current ticket details and locally recorded edit history."""
     def safe(value):
         return html.escape(str(value or ""), quote=True)
@@ -679,6 +709,8 @@ def ticket_details(submission_id, fields, record_id, reports=(), notified=False,
     ]
     if reports:
         lines.extend(["", html.escape(report_details(reports), quote=False)])
+    if audit_failures:
+        lines.extend(["", *(html.escape(message, quote=False) for message in audit_failures)])
     if notified:
         reason = (
             "the missing source file" if missing_source else "the accessibility issues"
@@ -744,14 +776,54 @@ def attachment_files(folder, metadata):
     return attachments
 
 
-def accessibility_summary(folder, metadata):
+def accessibility_summary(folder, metadata, audit_failures=(), reports=None):
     """HTML of the current upload's summary, or None when there is none."""
-    parts = [
-        (folder / n).read_text(encoding="utf-8")
-        for n in (metadata.get("generated") or [])
-        if n.endswith("_summary-report.html") and (folder / n).is_file()
-    ]
+    parts = (
+        [report.summary_html for report in reports]
+        if reports is not None else
+        [
+            (folder / n).read_text(encoding="utf-8")
+            for n in (metadata.get("generated") or [])
+            if n.endswith("_summary-report.html") and (folder / n).is_file()
+        ]
+    )
+    parts.extend(f"<p>{html.escape(message)}</p>" for message in audit_failures)
     return "\n".join(parts) or None
+
+
+def accessibility_failures(folder, metadata):
+    """Identify DOCX uploads without a complete set of accessibility reports."""
+    generated = set(metadata.get("generated") or [])
+    failures = []
+    for original in metadata.get("originals") or []:
+        path = Path(original)
+        if path.suffix.lower() != ".docx":
+            continue
+        if path.with_suffix(".json").as_posix() in generated:
+            continue
+        message = f"Accessibility report was not generated for {original}; manual review is required."
+        diagnostics = conversion_diagnostics(folder, {
+            "generated": [
+                name for name in generated
+                if Path(name).parent == path.parent and Path(name).name == "conversion-warnings.txt"
+            ],
+        })
+        if diagnostics:
+            message += f"\n{diagnostics}"
+        log.warning("%s", message)
+        failures.append(message)
+    return failures
+
+
+def conversion_diagnostics(folder, metadata):
+    """Read the current upload's saved conversion diagnostics."""
+    parts = []
+    for name in metadata.get("generated") or []:
+        if Path(name).name == "conversion-warnings.txt":
+            content = (folder / name).read_text(encoding="utf-8").strip()
+            if content:
+                parts.append(f"Conversion diagnostics ({name}):\n{content}")
+    return "\n\n".join(parts)
 
 
 def file_hashes(folder, names):
@@ -904,7 +976,8 @@ def _poll():
                 state and state.jotform_modified and modified > state.jotform_modified
             ):
                 fields["Stage"] = "Submission"
-            reports = accessibility_reports(folder, metadata)
+            audit_failures = accessibility_failures(folder, metadata)
+            reports = accessibility_reports(folder, metadata, audit_failures)
             missing_source = missing_source_file(metadata)
             needs_notification = missing_source or any(report.failed for report in reports)
             _sync_store.record_event(submission_id, event(
@@ -915,6 +988,7 @@ def _poll():
                     "reports": [
                         {"file": r.filename, "score": r.score, "failed": r.failed} for r in reports
                     ],
+                    "failures": audit_failures,
                 },
                 dedupe_key=modified,
             ))
@@ -923,11 +997,14 @@ def _poll():
                 STATUS_AUTO_RESPONDED if notification_sent
                 else STATUS_INITIAL if is_new else STATUS_UPDATED
             )
-            summary_html = accessibility_summary(folder, metadata)
+            summary_html = accessibility_summary(folder, metadata, audit_failures, reports)
             fields["Accessibility summary"] = summary_html
             # NocoDB is the system of record, so it is synchronized first and its
             # ID is persisted before any LibAnswers call is attempted.
-            record_id = sync_nocodb(submission_id, state.nocodb_record_id if state else None, fields)
+            record_id = sync_nocodb(
+                submission_id, state.nocodb_record_id if state else None, fields,
+                conversion_diagnostics(folder, metadata),
+            )
             # The previous modified timestamp is kept until every step succeeds,
             # so an incomplete submission is retried on the next cycle.
             ticket_id = state.libanswers_ticket_id if state else None
@@ -945,6 +1022,8 @@ def _poll():
                 dedupe_key=f"{record_id}:{modified}",
             )])
             for field_name, paths in attachment_files(folder, metadata).items():
+                if field_name == "Accessibility report":
+                    paths = [report.attachment for report in reports]
                 _nocodb_client.replace_attachments(record_id, field_name, paths)
             log.info("NocoDB attachments uploaded", extra={"jotform_submission_id": submission_id})
 
@@ -954,7 +1033,7 @@ def _poll():
                     str(submitter.get("name") or fields.get("Author Name") or ""),
                     str(fields.get("Email") or submitter.get("email") or ""),
                     f"IR submission {submission_id}",
-                    ticket_details(submission_id, fields, record_id, reports),
+                    ticket_details(submission_id, fields, record_id, reports, audit_failures=audit_failures),
                 )
                 relationship.libanswers_ticket_id = ticket_id
                 _sync_store.save_relationship(relationship, [event(
@@ -968,7 +1047,10 @@ def _poll():
                 )
             if not _sync_store.has_step(submission_id, modified, "ticket_prepared"):
                 _libanswers_client.update_ticket_details(
-                    ticket_id, ticket_details(submission_id, fields, record_id, reports, updates=updates)
+                    ticket_id, ticket_details(
+                        submission_id, fields, record_id, reports, updates=updates,
+                        audit_failures=audit_failures,
+                    )
                 )
                 _sync_store.mark_step(submission_id, modified, "ticket_prepared")
 
@@ -979,6 +1061,7 @@ def _poll():
                         ticket_details(
                             submission_id, fields, record_id, reports,
                             notified=True, missing_source=missing_source, updates=updates,
+                            audit_failures=audit_failures,
                         ),
                     )
                     send_accessibility_notification(

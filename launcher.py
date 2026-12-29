@@ -97,11 +97,14 @@ def load_spec(job_dir, limits):
     language = raw.get("language")
     if language is not None and (not isinstance(language, str) or not LANGUAGE.match(language)):
         raise JobRejected("Invalid language")
+    title = raw.get("title")
+    if title is not None and (not isinstance(title, str) or "\x00" in title):
+        raise JobRejected("Invalid title")
     reserved = raw.get("reserved_pdf_names", [])
     if not isinstance(reserved, list) or len(reserved) > MAX_RESERVED:
         raise JobRejected("Invalid reserved names")
     reserved = [safe_name(item) for item in reserved]
-    return {"format": raw["format"], "name": name, "language": language,
+    return {"format": raw["format"], "name": name, "language": language, "title": title,
             "reserved_pdf_names": reserved}
 
 
@@ -345,16 +348,16 @@ def parse_args(argv=None):
                         help="Private scratch directory, not visible to the application")
     parser.add_argument("--image", default="ir-submissions-converter:latest")
     parser.add_argument("--max-concurrent", type=int, default=2)
-    parser.add_argument("--job-timeout", type=int, default=240, help="Seconds per container")
+    parser.add_argument("--job-timeout", type=int, default=2400, help="Seconds per container")
     parser.add_argument("--memory", default="2g")
     parser.add_argument("--cpus", type=float, default=1.5)
     parser.add_argument("--pids", type=int, default=256)
     parser.add_argument("--tmp-mib", type=int, default=128)
     parser.add_argument("--work-mib", type=int, default=768)
-    parser.add_argument("--max-output-bytes", type=int, default=200 * 1024 * 1024)
+    parser.add_argument("--max-output-bytes", type=int, default=300 * 1024 * 1024)
     parser.add_argument("--max-output-file-bytes", type=int, default=100 * 1024 * 1024)
     parser.add_argument("--max-output-files", type=int, default=50)
-    parser.add_argument("--a11y-max-html", type=int, default=10_000_000,
+    parser.add_argument("--a11y-max-html", type=int, default=100_000_000,
                         help="Largest HTML file (characters) the accessibility audit accepts")
     parser.add_argument("--retention", type=int, default=3600,
                         help="Seconds before unclaimed jobs and old results are removed")

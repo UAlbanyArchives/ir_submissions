@@ -233,15 +233,22 @@ For each new or edited submission, current files are uploaded to NocoDB
 | NocoDB field | Content |
 |---|---|
 | Original File | Most recent file uploaded to Jotform (`.docx`, `.tex`, etc.) |
-| Display HTML | Generated `.html`, sanitized with `nh3` to a static subset (no scripts, styles, forms, embeds, event handlers, or non-web links) |
+| Display HTML | Generated `.html`, sanitized with `nh3` to a static subset including SVG graphics (no scripts, forms, embeds, event handlers, or unsafe links) |
 | Markdown | Generated `.md`, converted from the sanitized HTML with raw HTML disabled |
 | PDF | DOCX converted to tagged PDF with PDF/UA export enabled |
 | Accessibility report | `<name>-accessibility-report.docx` |
 | Accessibility summary | `<name>_summary-report.html` contents (rich text) |
 
 PDFs are exported directly from DOCX by LibreOffice. Tagged PDF and PDF/UA
-export options are enabled. When a current output or summary is unavailable,
-the corresponding NocoDB field is cleared instead of retaining an older version.
+export options are enabled. When a current output is unavailable, the
+corresponding NocoDB attachment field is cleared instead of retaining an older
+version. A missing DOCX accessibility report is noted in the Accessibility
+summary rather than retaining an older summary.
+
+Active SVG content and external image references are removed. Markdown is
+generated from the sanitized HTML, retaining embedded raster images and SVG
+graphics as data URLs. Image data is temporarily replaced with short
+placeholders during the Pandoc Markdown conversion to reduce memory use.
 
 The HTML is audited with `a11ytoolkit audit`; the raw result is saved as
 `<name>.json` next to the files, and the docx and summary are built from it by
@@ -253,6 +260,8 @@ a link to instructions for fixing headers in Word. The displayed score is the
 original toolkit score, which may still reflect omitted findings. The full DOCX
 report retains them, but we should probably just omit the score.
 
+The Jotform Title answer is saved as submitted and passed to Pandoc as the
+HTML document title. Editing the title reconverts the uploaded DOCX files.
 For HTML conversion, the submission's Language answer is mapped to a language
 tag and passed to Pandoc. Missing or unrecognized values are not guessed;
 unrecognized values are logged. Existing unchanged submissions are not
@@ -300,9 +309,10 @@ Notification progress is saved per submission version. If recording the ticket
 or status fails, the service retries without deliberately resending the email,
 including when a newer edit arrives. SMTP cannot guarantee exactly-once
 delivery: a crash or connection failure after relay acceptance but before the
-local sent checkpoint can lead to a duplicate on retry. Failed or missing
-audits cannot establish a passing score and are logged; accessibility responses
-use only generated reports.
+local sent checkpoint can lead to a duplicate on retry. Missing or invalid DOCX reports produce
+a warning in the logs, the LibAnswers ticket, and the NocoDB Accessibility
+summary; they assume a manual review and do not by themselves trigger an
+accessibility email. Accessibility responses use only valid generated reports.
 
 ## Sandboxed conversion
 DOCX conversion (Pandoc, LibreOffice, accessibility audit) never runs in the main app. The app writes a job
@@ -324,15 +334,16 @@ The launcher's work directory (`LAUNCHER_WORK_DIR`, default `/var/lib/ir-convert
 path inside and outside the launcher container. This is required: the Docker daemon resolves the bind-mount
 sources of the conversion containers on the Docker host, so the path must exist there. On Docker Desktop it
 lives inside the Docker VM. Compose sets `--memory` to `4g` and `--max-concurrent` to `1`; the launcher
-defaults are `2g` and `2` when run without those options. Other launcher options include `--job-timeout` (240s),
+defaults are `2g` and `2` when run without those options. Other launcher options include `--job-timeout` (2400s),
 `--cpus` (1.5), `--pids` (256), `--tmp-mib`, `--work-mib`, `--max-output-*`, `--a11y-max-html` (largest HTML
-the accessibility audit accepts; a11y-toolkit's own limit is 3 MB, the default here is 10,000,000 characters),
+the accessibility audit accepts; a11y-toolkit's own limit is 3 million characters, the default here is 100 million),
 `--image`, `--uid/--gid`) can be set by extending the `command` of the `launcher` service.
 
 Each job runs in a fresh container with `--network none`, a non-root user, read-only root filesystem, all
 capabilities dropped, `no-new-privileges`, Docker's default seccomp profile, no secrets or application
 state, a read-only input mount, a separate output mount, size-limited `noexec` tmpfs storage, and CPU, memory,
-PID, file-size and time limits. The container is killed and removed on completion or timeout; labelled
+PID, file-size and time limits. The default total generated-output limit is 300 MiB,
+with a 100 MiB limit per file. The container is killed and removed on completion or timeout; labelled
 leftovers are removed at launcher start. Job metadata can only carry the document name, language and reserved
 PDF names; the image, command, mounts and security options are fixed by the launcher.
 
@@ -345,12 +356,19 @@ disabled and links not updated. Source files are never modified.
 
 If the launcher is down or Docker is unavailable, the app raises (after the launcher heartbeat goes stale) and the submission is retried on the next poll
 as before; rejected or failed conversions are logged and skipped as before. App settings: `CONVERSION_JOBS_DIR`
-(`/jobs`) and `CONVERSION_WAIT_SECONDS` (900). Only `.docx` is supported; the job `format` field is the
+(`/jobs`) and `CONVERSION_WAIT_SECONDS` (2700). Only `.docx` is supported; the job `format` field is the
 extension point for `.tex`.
 
 Converter warnings are logged by the launcher and summarized by the app, even
-when other outputs were created successfully. Partial conversions are not
-automatically retried; check the launcher logs for the complete warning.
+when other outputs were created successfully. Pandoc stderr, including warnings
+from successful conversions (except missing-translation warnings), and Pandoc, HTML sanitization, PDF conversion,
+accessibility audit, or report-generation failures are also saved in `conversion-warnings.txt` in the upload's version
+directory. They are appended to the NocoDB `Errors` field, retaining
+existing notes and earlier diagnostics. Retries do not duplicate identical
+entries. These diagnostics do not themselves trigger an author email right now.
+Partial conversions are not automatically retried, use the launcher logs for
+other converter warnings. The DOCX report omits embedded image data from manual
+review examples. The raw JSON retains the complete audit.
 
 ## Tests
 Tests are in `test_main.py`, `test_workflow.py`, and `test_sandbox.py` and use `pytest`. Pandoc, a11ytoolkit, and network calls are mocked, and no environment variables are needed.

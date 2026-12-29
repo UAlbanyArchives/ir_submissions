@@ -187,10 +187,15 @@ def add_manual_review_summary(document, questions):
                 or item.get("selector")
                 or "Element not identified"
             )
+            if isinstance(source, str) and source.lower().startswith("data:"):
+                source = item.get("selector") or "Embedded image (data omitted)"
             add_bullet(document, source)
 
             question_text = item.get("question")
             if question_text:
+                src = item.get("src")
+                if isinstance(src, str) and src.lower().startswith("data:"):
+                    question_text = question_text.replace(src, "[embedded image data omitted]")
                 paragraph = document.add_paragraph()
                 paragraph.paragraph_format.left_indent = Inches(0.35)
                 paragraph.add_run("Review question: ").bold = True

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import converter_job
 import launcher
 import logging_config
 import sandbox_client
@@ -115,6 +116,13 @@ def test_limits_use_real_bytes_not_declared_sizes(tmp_path):
 
 # ---- launcher ----
 
+def test_launcher_large_html_limit_default_and_override(tmp_path):
+    args = ["--jobs-dir", str(tmp_path / "jobs"), "--work-dir", str(tmp_path / "work")]
+    assert launcher.parse_args(args).a11y_max_html >= 60_000_000
+    assert launcher.parse_args(args).max_output_bytes >= 250_000_000
+    assert launcher.parse_args(args + ["--a11y-max-html", "5000000"]).a11y_max_html == 5_000_000
+
+
 def config(tmp_path, **overrides):
     args = launcher.parse_args(["--jobs-dir", str(tmp_path / "jobs"), "--work-dir", str(tmp_path / "work")])
     for key, value in overrides.items():
@@ -153,7 +161,7 @@ def test_metadata_cannot_influence_command(tmp_path):
     submit(cfg, spec={"format": "docx", "name": "p.docx", "image": "evil", "command": "sh",
                       "mounts": ["/:/host"], "privileged": True})
     spec = launcher.load_spec(cfg.incoming / ("a" * 32), cfg.limits)
-    assert set(spec) == {"format", "name", "language", "reserved_pdf_names"}
+    assert set(spec) == {"format", "name", "language", "title", "reserved_pdf_names"}
     assert "evil" not in " ".join(launcher.docker_command("a" * 32, "/i", "/o", cfg))
 
 
@@ -162,6 +170,8 @@ def test_metadata_cannot_influence_command(tmp_path):
     {"format": "docx", "name": "x.txt"},
     {"format": "exe", "name": "x.docx"},
     {"format": "docx", "name": "x.docx", "language": "en; rm"},
+    {"format": "docx", "name": "x.docx", "title": ["not text"]},
+    {"format": "docx", "name": "x.docx", "title": "nul\x00character"},
     {"format": "docx", "name": "x.docx", "reserved_pdf_names": ["a/b.pdf"]},
 ])
 def test_invalid_specs_rejected(tmp_path, spec):
@@ -232,6 +242,20 @@ def test_successful_job_logs_converter_warnings(tmp_path, monkeypatch, caplog):
     assert result(cfg)["message"] == warning
     assert job_id in caplog.text
     assert warning in caplog.text
+
+
+def test_conversion_diagnostics_survive_launcher_and_installation(tmp_path, monkeypatch):
+    cfg = config(tmp_path)
+    job_id = submit(cfg)
+    warning = b'[WARNING] Could not convert TeX math\n  unexpected "\\""'
+    fake_container(monkeypatch, {"conversion-warnings.txt": warning}, stderr="")
+    launcher.process_job(job_id, cfg)
+
+    folder = tmp_path / "submission"
+    folder.mkdir()
+    created = result(cfg)["created"]
+    assert sandbox_client._install_outputs(cfg.results / job_id / "files", created, folder) == created
+    assert (folder / "conversion-warnings.txt").read_bytes() == warning
 
 
 def test_converter_logs_warnings_but_not_routine_info():
@@ -352,17 +376,38 @@ def test_client_installs_outputs_and_cleans_up(tmp_path, folder, monkeypatch):
 
     def wait(result_dir, *_):
         job = jobs / "incoming" / result_dir.name
-        seen["spec"] = json.loads((job / "job.json").read_text())
+        seen["spec"] = launcher.load_spec(job, DocxLimits())
         (result_dir / "files").mkdir(parents=True)
         (result_dir / "files" / "paper.html").write_text("<p>hi</p>")
         return {"status": "ok", "created": ["paper.html"]}
     monkeypatch.setattr(sandbox_client, "_wait_for_status", wait)
-    created = sandbox_client.run_conversion(folder, "paper.docx", {"paper.pdf"}, "en", jobs_dir=jobs)
+    created = sandbox_client.run_conversion(folder, "paper.docx", {"paper.pdf"}, "en", "A & B", jobs_dir=jobs)
     assert created == ["paper.html"]
     assert (folder / "paper.html").read_text() == "<p>hi</p>"
     assert seen["spec"]["reserved_pdf_names"] == ["paper.pdf"]
+    assert seen["spec"]["title"] == "A & B"
     assert list((jobs / "incoming").iterdir()) == [] and list((jobs / "results").iterdir()) == []
     assert (folder / "paper.docx").exists()
+
+
+def test_converter_job_passes_title_to_conversion(tmp_path, monkeypatch):
+    input_dir = tmp_path / "input"
+    output_dir = tmp_path / "output"
+    input_dir.mkdir()
+    output_dir.mkdir()
+    make_docx(input_dir / "source")
+    (input_dir / "job.json").write_text(json.dumps({
+        "name": "paper.docx", "language": "en", "title": "A & B",
+        "reserved_pdf_names": ["paper.pdf"],
+    }), encoding="utf-8")
+    work = tmp_path / "work"
+    monkeypatch.setattr(converter_job, "INPUT", input_dir)
+    monkeypatch.setattr(converter_job, "OUTPUT", output_dir)
+    monkeypatch.setattr(converter_job, "WORK", work)
+    calls = []
+    monkeypatch.setattr(converter_job, "convert_docx", lambda *args: calls.append(args) or [])
+    assert converter_job.run() == 0
+    assert calls == [(work, "paper.docx", {"paper.pdf"}, "en", "A & B")]
 
 
 def test_client_logs_warnings_from_successful_conversion(tmp_path, folder, monkeypatch, caplog):
@@ -375,9 +420,12 @@ def test_client_logs_warnings_from_successful_conversion(tmp_path, folder, monke
 
 
 @pytest.mark.parametrize("status", ["rejected", "failed", "timeout"])
-def test_client_document_failures_return_no_files(tmp_path, folder, monkeypatch, status):
-    monkeypatch.setattr(sandbox_client, "_wait_for_status", fake_launcher(tmp_path, {"status": status, "created": []}))
-    assert sandbox_client.run_conversion(folder, "paper.docx", jobs_dir=tmp_path / "jobs") == []
+def test_client_document_failures_save_diagnostics(tmp_path, folder, monkeypatch, status):
+    monkeypatch.setattr(sandbox_client, "_wait_for_status", fake_launcher(
+        tmp_path, {"status": status, "message": "reason", "created": []}
+    ))
+    assert sandbox_client.run_conversion(folder, "paper.docx", jobs_dir=tmp_path / "jobs") == ["conversion-warnings.txt"]
+    assert f"Conversion {status} for paper.docx: reason" in (folder / "conversion-warnings.txt").read_text(encoding="utf-8")
 
 
 def test_client_unavailable_and_wait_timeout_raise(tmp_path, folder, monkeypatch):

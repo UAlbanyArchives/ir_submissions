@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -445,6 +446,24 @@ def test_metadata_yml_matches_returned(saved):
     assert on_disk == saved.meta
 
 
+def test_submission_title_is_preserved_before_mapping_and_conversion(saved):
+    assert saved.meta["fields"]["title"]["answer"] == "My fancy dancy paper"
+    assert map_submitter_and_generated(saved.meta, [])["Title"] == "My fancy dancy paper"
+    assert SUBMISSION["answers"]["27"]["answer"] == "My fancy dancy paper"
+
+
+@pytest.mark.parametrize("title", [None, "", "Please Select"])
+def test_missing_title_is_not_sent_to_conversion(tmp_path, monkeypatch, title):
+    submission = dict(SUBMISSION, answers=dict(SUBMISSION["answers"]))
+    submission["answers"]["27"] = dict(submission["answers"]["27"], answer=title)
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main, "retry_jotform_request", lambda *args, **kwargs: SimpleNamespace(content=b"docx"))
+    convert = mock.Mock(return_value=[])
+    monkeypatch.setattr(main, "convert_docx", convert)
+    main.save_submission(submission)
+    assert convert.call_args.args[-1] is None
+
+
 def test_submitter_skips_empty_name(saved):
     assert saved.meta["submitter"] == {"name": "An Author", "email": "test@albany.edu"}
 
@@ -493,7 +512,7 @@ def test_fields_in_form_order(saved):
 def test_files_downloaded_and_converted(saved):
     assert saved.meta["files"] == ["v1/some_document.docx", "v1/x.md"]
     assert (saved.folder / "v1" / "some_document.docx").read_bytes() == b"docx-bytes"
-    saved.convert.assert_called_once_with(saved.folder / "v1", "some_document.docx", set(), None)
+    saved.convert.assert_called_once_with(saved.folder / "v1", "some_document.docx", set(), None, "My fancy dancy paper")
 
 
 @pytest.mark.parametrize("value,expected", [
@@ -518,7 +537,33 @@ def test_submission_language_after_upload_is_used_for_html(monkeypatch, tmp_path
     convert = mock.Mock(return_value=[])
     monkeypatch.setattr(main, "convert_docx", convert)
     main.save_submission(submission)
-    convert.assert_called_once_with(tmp_path / submission["id"] / "v1", "some_document.docx", set(), "en")
+    convert.assert_called_once_with(
+        tmp_path / submission["id"] / "v1", "some_document.docx", set(), "en", "My fancy dancy paper"
+    )
+
+
+def test_title_edit_reconverts_existing_upload_when_case_changes(monkeypatch, tmp_path):
+    submission = dict(SUBMISSION, answers=dict(SUBMISSION["answers"]))
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main, "retry_jotform_request", lambda *args, **kwargs: SimpleNamespace(content=b"docx"))
+    convert = mock.Mock(return_value=[])
+    monkeypatch.setattr(main, "convert_docx", convert)
+    main.save_submission(submission)
+    main.save_submission(submission)
+    assert convert.call_count == 1
+    submission["answers"]["27"] = dict(
+        submission["answers"]["27"], answer="NASA's role in iOS", prettyFormat="NASA's role in iOS"
+    )
+    metadata = main.save_submission(submission)
+    assert metadata["fields"]["title"]["answer"] == "NASA's role in iOS"
+    assert metadata["fields"]["title"]["pretty"] == "NASA's role in iOS"
+    assert convert.call_count == 2
+    assert convert.call_args.args[-1] == "NASA's role in iOS"
+    assert yaml.safe_load((tmp_path / submission["id"] / "v1" / "version.yml").read_text(encoding="utf-8"))["title"] == "NASA's role in iOS"
+    submission["answers"]["27"]["answer"] = "NASA's role in IOS"
+    main.save_submission(submission)
+    assert convert.call_count == 3
+    assert convert.call_args.args[-1] == "NASA's role in IOS"
 
 
 def write_pandoc_output(command):
@@ -529,6 +574,102 @@ def write_pandoc_output(command):
             if "--standalone" in command else "Hi\n",
             encoding="utf-8",
         )
+
+
+def test_pandoc_warnings_are_saved_without_blocking_outputs(tmp_path, monkeypatch, caplog):
+    warning = '[WARNING] Could not convert TeX math {f"}_{i}\n  unexpected "\\""'
+
+    def run(command, **kwargs):
+        write_pandoc_output(command)
+        if "--convert-to" in command:
+            output_dir = Path(command[command.index("--outdir") + 1])
+            (output_dir / "paper.pdf").write_bytes(b"%PDF-1.7\nresult")
+        stderr = warning if command[0] == "pandoc" and "--standalone" in command else ""
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr=stderr)
+
+    monkeypatch.setattr(conversion.subprocess, "run", run)
+    monkeypatch.setattr(conversion, "check_accessibility", lambda folder, name: [])
+    result = conversion.convert_docx(tmp_path, "paper.docx")
+
+    assert result == ["paper.html", "paper.md", "paper.pdf", "conversion-warnings.txt"]
+    assert warning in (tmp_path / "conversion-warnings.txt").read_text(encoding="utf-8")
+    assert warning in caplog.text
+
+
+@pytest.mark.parametrize(("stderr", "expected"), [
+    (
+        "[WARNING] Could not load translations for en\n"
+        "  data file translations/en.yaml not found\n"
+        "[WARNING] The term Abstract has no translation defined.\n",
+        None,
+    ),
+    (
+        "[WARNING] Could not load translations for fr\r\n"
+        "  data file translations/fr.yaml not found\r\n"
+        "[WARNING] The term Abstract has no translation defined.\r\n"
+        "[WARNING] Could not convert TeX math\n",
+        "[WARNING] Could not convert TeX math",
+    ),
+    (
+        "[WARNING] Could not load translations for en\n"
+        "  permission denied\n",
+        "[WARNING] Could not load translations for en\n  permission denied",
+    ),
+])
+def test_pandoc_missing_translation_warnings_are_suppressed(tmp_path, monkeypatch, caplog, stderr, expected):
+    def run(command, **kwargs):
+        write_pandoc_output(command)
+        if "--convert-to" in command:
+            output_dir = Path(command[command.index("--outdir") + 1])
+            (output_dir / "paper.pdf").write_bytes(b"%PDF-1.7\nresult")
+        diagnostic = stderr if command[0] == "pandoc" and "--standalone" in command else ""
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr=diagnostic)
+
+    monkeypatch.setattr(conversion.subprocess, "run", run)
+    monkeypatch.setattr(conversion, "check_accessibility", lambda folder, name: [])
+    result = conversion.convert_docx(tmp_path, "paper.docx", language="en")
+
+    warning_path = tmp_path / "conversion-warnings.txt"
+    if expected is None:
+        assert result == ["paper.html", "paper.md", "paper.pdf"]
+        assert not warning_path.exists()
+        assert not caplog.text
+    else:
+        assert result == ["paper.html", "paper.md", "paper.pdf", "conversion-warnings.txt"]
+        assert expected in warning_path.read_text(encoding="utf-8")
+        assert expected in caplog.text
+        if "TeX" in expected:
+            assert "translation" not in warning_path.read_text(encoding="utf-8")
+            assert "translation" not in caplog.text
+
+
+def test_pandoc_failure_is_saved_with_other_outputs(tmp_path, monkeypatch):
+    def run(command, **kwargs):
+        if command[0] == "pandoc":
+            raise subprocess.CalledProcessError(1, command, stderr="invalid document")
+        output_dir = Path(command[command.index("--outdir") + 1])
+        (output_dir / "paper.pdf").write_bytes(b"%PDF-1.7\nresult")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(conversion.subprocess, "run", run)
+    result = conversion.convert_docx(tmp_path, "paper.docx")
+
+    assert result == ["paper.pdf", "conversion-warnings.txt"]
+    assert "invalid document" in (tmp_path / "conversion-warnings.txt").read_text(encoding="utf-8")
+
+
+def test_pandoc_timeout_saves_partial_byte_diagnostics(tmp_path, monkeypatch):
+    def run(command, **kwargs):
+        if command[0] == "pandoc":
+            raise subprocess.TimeoutExpired(command, 600, stderr=b"partial warning \xff")
+        output_dir = Path(command[command.index("--outdir") + 1])
+        (output_dir / "paper.pdf").write_bytes(b"%PDF-1.7\nresult")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(conversion.subprocess, "run", run)
+    conversion.convert_docx(tmp_path, "paper.docx")
+    assert "partial warning \ufffd" in (tmp_path / "conversion-warnings.txt").read_text(encoding="utf-8")
+
 
 def test_pandoc_html_gets_language_without_changing_markdown(tmp_path, monkeypatch):
     commands = []
@@ -547,6 +688,147 @@ def test_pandoc_html_gets_language_without_changing_markdown(tmp_path, monkeypat
     html_command, markdown = commands[:2]
     assert "--metadata" not in markdown
     assert html_command[html_command.index("--metadata") + 1] == "lang=en"
+
+
+def test_pandoc_uses_submission_title_for_html_without_changing_markdown(tmp_path, monkeypatch):
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        write_pandoc_output(command)
+        if "--convert-to" in command:
+            output_dir = Path(command[command.index("--outdir") + 1])
+            (output_dir / "paper.pdf").write_bytes(b"%PDF-1.7\nresult")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(conversion.subprocess, "run", run)
+    monkeypatch.setattr(conversion, "check_accessibility", lambda folder, name: [])
+    conversion.convert_docx(tmp_path, "paper.docx", language="en", title="A & B: A Title")
+    assert "pagetitle=A & B: A Title" in commands[0]
+    assert "lang=en" in commands[0]
+    assert "--metadata" not in commands[1]
+
+
+@pytest.mark.skipif(shutil.which("pandoc") is None, reason="Pandoc is not installed")
+def test_pandoc_sets_escaped_html_title_without_inserting_body_heading(tmp_path, monkeypatch):
+    from docx import Document
+
+    doc = Document()
+    doc.add_paragraph("Document body")
+    doc.save(tmp_path / "paper.docx")
+    real_run = subprocess.run
+
+    def run(command, **kwargs):
+        if command[0] == "pandoc":
+            return real_run(command, **kwargs)
+        output_dir = Path(command[command.index("--outdir") + 1])
+        (output_dir / "paper.pdf").write_bytes(b"%PDF-1.7\nresult")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(conversion.subprocess, "run", run)
+    monkeypatch.setattr(conversion, "check_accessibility", lambda folder, name: [])
+    conversion.convert_docx(tmp_path, "paper.docx", title="NASA's role in iOS & <Research>")
+    html_output = (tmp_path / "paper.html").read_text(encoding="utf-8")
+    markdown_output = (tmp_path / "paper.md").read_text(encoding="utf-8")
+    assert "<title>NASA&#x27;s role in iOS &amp; &lt;Research&gt;</title>" in html_output
+    assert "NASA" not in html_output.split("<body>", 1)[1]
+    assert markdown_output.strip() == "Document body"
+
+
+def test_markdown_preserves_large_embedded_raster_and_svg_images(tmp_path, monkeypatch):
+    import base64
+    import re
+    import xml.etree.ElementTree as ET
+
+    raster = "data:image/png;base64," + "A" * 12_000_000
+    source = (
+        f'<img src="{raster}" alt="Raster">'
+        '<svg alt="Vector &amp; text" viewBox="0 0 10 10">'
+        '<path d="M0 0L10 10"/><image xlink:href="data:image/png;base64,AAAA"/>'
+        '</svg>'
+    )
+    (tmp_path / "paper.html").write_text(source, encoding="utf-8")
+
+    def run(command, **kwargs):
+        prepared = Path(command[command.index("--sandbox") + 1]).read_text(encoding="utf-8")
+        urls = re.findall(r"https://ir-submissions\.invalid/[a-f0-9]+/\d+", prepared)
+        assert len(prepared) < 1000
+        assert len(urls) == 2
+        Path(command[command.index("-o") + 1]).write_text(
+            "\n".join(f"![image]({url})" for url in urls), encoding="utf-8"
+        )
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(conversion.subprocess, "run", run)
+    conversion.convert_markdown(tmp_path, "paper.html", "paper.md")
+    markdown = (tmp_path / "paper.md").read_text(encoding="utf-8")
+    assert raster in markdown
+    svg_data = re.search(r"data:image/svg\+xml;base64,([A-Za-z0-9+/=]+)", markdown).group(1)
+    root = ET.fromstring(base64.b64decode(svg_data))
+    assert root.tag.endswith("svg")
+    assert any(element.tag.endswith("image") for element in root.iter())
+    assert "ir-submissions.invalid" not in markdown
+
+
+def test_markdown_warns_when_pandoc_omits_an_image(tmp_path, monkeypatch):
+    (tmp_path / "paper.html").write_text('<img src="data:image/png;base64,AAAA">', encoding="utf-8")
+
+    def run(command, **kwargs):
+        Path(command[command.index("-o") + 1]).write_text("no images", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(conversion.subprocess, "run", run)
+    with pytest.raises(ValueError, match="omitted 1 embedded image"):
+        conversion.convert_markdown(tmp_path, "paper.html", "paper.md")
+    assert not (tmp_path / "paper.md").exists()
+
+
+def test_markdown_restores_distinct_images_with_double_digit_placeholders(tmp_path, monkeypatch):
+    import base64
+    import re
+
+    sources = [
+        "data:image/png;base64," + base64.b64encode(f"image-{index}".encode()).decode()
+        for index in range(12)
+    ]
+    (tmp_path / "paper.html").write_text(
+        "".join(f'<img src="{source}" alt="image">' for source in sources), encoding="utf-8"
+    )
+
+    def run(command, **kwargs):
+        prepared = Path(command[command.index("--sandbox") + 1]).read_text(encoding="utf-8")
+        urls = re.findall(r"https://ir-submissions\.invalid/[a-f0-9]+/\d+", prepared)
+        Path(command[command.index("-o") + 1]).write_text(
+            "\n".join(f"![image]({url})" for url in urls), encoding="utf-8"
+        )
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(conversion.subprocess, "run", run)
+    conversion.convert_markdown(tmp_path, "paper.html", "paper.md")
+    markdown = (tmp_path / "paper.md").read_text(encoding="utf-8")
+    assert re.findall(r"data:image/png;base64,[A-Za-z0-9+/=]+", markdown) == sources
+
+
+def test_markdown_detects_missing_placeholder_even_with_a_longer_matching_prefix(tmp_path, monkeypatch):
+    import re
+
+    (tmp_path / "paper.html").write_text(
+        "".join('<img src="data:image/png;base64,AAAA" alt="image">' for _ in range(11)),
+        encoding="utf-8",
+    )
+
+    def run(command, **kwargs):
+        prepared = Path(command[command.index("--sandbox") + 1]).read_text(encoding="utf-8")
+        urls = re.findall(r"https://ir-submissions\.invalid/[a-f0-9]+/\d+", prepared)
+        Path(command[command.index("-o") + 1]).write_text(
+            "\n".join(f"![image]({url})" for index, url in enumerate(urls) if index != 1),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(conversion.subprocess, "run", run)
+    with pytest.raises(ValueError, match="omitted 1 embedded image"):
+        conversion.convert_markdown(tmp_path, "paper.html", "paper.md")
 
 
 def test_convert_docx_creates_tagged_pdf_and_keeps_pandoc_outputs(tmp_path, monkeypatch):
@@ -575,7 +857,7 @@ def test_convert_docx_creates_tagged_pdf_and_keeps_pandoc_outputs(tmp_path, monk
         "UseTaggedPDF": {"type": "boolean", "value": "true"},
         "PDFUACompliance": {"type": "boolean", "value": "true"},
     }
-    assert kwargs["timeout"] == 120
+    assert kwargs["timeout"] == 900
 
 
 @pytest.mark.parametrize("failure", ["timeout", "error", "unavailable", "missing", "invalid"])
@@ -598,7 +880,7 @@ def test_pdf_conversion_failure_preserves_other_outputs(tmp_path, monkeypatch, c
     monkeypatch.setattr(conversion, "check_accessibility", lambda folder, name: [])
     result = conversion.convert_docx(tmp_path, "paper.docx")
 
-    assert result == ["paper.html", "paper.md"]
+    assert result == ["paper.html", "paper.md", "conversion-warnings.txt"]
     assert "PDF" in caplog.text
     assert not (tmp_path / "paper.pdf").exists()
 
@@ -612,7 +894,107 @@ def test_pdf_conversion_runs_when_pandoc_fails(tmp_path, monkeypatch):
         return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr(conversion.subprocess, "run", run)
-    assert conversion.convert_docx(tmp_path, "paper.docx") == ["paper.pdf"]
+    assert conversion.convert_docx(tmp_path, "paper.docx") == ["paper.pdf", "conversion-warnings.txt"]
+
+
+def test_html_sanitization_failure_is_not_reported_as_pandoc_failure(tmp_path, monkeypatch, caplog):
+    def run(command, **kwargs):
+        write_pandoc_output(command)
+        if "--convert-to" in command:
+            output_dir = Path(command[command.index("--outdir") + 1])
+            (output_dir / "paper.pdf").write_bytes(b"%PDF-1.7\nresult")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(conversion.subprocess, "run", run)
+    monkeypatch.setattr(conversion, "sanitize_html", mock.Mock(side_effect=ValueError("invalid HTML")))
+
+    result = conversion.convert_docx(tmp_path, "paper.docx")
+
+    assert result == ["paper.pdf", "conversion-warnings.txt"]
+    assert not (tmp_path / "paper.html").exists()
+    assert "HTML sanitization failed" in caplog.text
+    assert "Pandoc conversion failed" not in caplog.text
+
+
+def test_accessibility_audit_timeout_is_reported_without_blocking_other_formats(
+    tmp_path, monkeypatch, caplog,
+):
+    def run(command, **kwargs):
+        if command[0] == "pandoc":
+            write_pandoc_output(command)
+        elif "--convert-to" in command:
+            output_dir = Path(command[command.index("--outdir") + 1])
+            (output_dir / "paper.pdf").write_bytes(b"%PDF-1.7\nresult")
+        else:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(conversion.subprocess, "run", run)
+    result = conversion.convert_docx(tmp_path, "paper.docx")
+
+    assert result == ["paper.html", "paper.md", "paper.pdf", "conversion-warnings.txt"]
+    assert "timed out after 600 seconds" in (tmp_path / "conversion-warnings.txt").read_text(encoding="utf-8")
+    assert "Accessibility audit could not run" in caplog.text
+    assert "Pandoc conversion failed" not in caplog.text
+
+
+@pytest.mark.parametrize(("output", "returncode", "detail"), [
+    ('{"error": "HTML larger than 10 MB"}', 1, "HTML larger than 10 MB"),
+    ("not json", 1, "not json"),
+    ('{"findings": [{}]}', 0, "Invalid accessibility findings"),
+])
+def test_accessibility_audit_failures_are_saved(tmp_path, monkeypatch, output, returncode, detail):
+    def run(command, **kwargs):
+        if command[0] == "pandoc":
+            write_pandoc_output(command)
+        elif "--convert-to" in command:
+            output_dir = Path(command[command.index("--outdir") + 1])
+            (output_dir / "paper.pdf").write_bytes(b"%PDF-1.7\nresult")
+        else:
+            return subprocess.CompletedProcess(command, returncode, stdout=output, stderr="")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(conversion.subprocess, "run", run)
+    result = conversion.convert_docx(tmp_path, "paper.docx")
+    assert "conversion-warnings.txt" in result
+    assert detail in (tmp_path / "conversion-warnings.txt").read_text(encoding="utf-8")
+    assert "paper.pdf" in result
+
+
+def test_accessibility_report_creation_failure_is_saved(tmp_path, monkeypatch):
+    def run(command, **kwargs):
+        if command[0] == "pandoc":
+            write_pandoc_output(command)
+        elif "--convert-to" in command:
+            output_dir = Path(command[command.index("--outdir") + 1])
+            (output_dir / "paper.pdf").write_bytes(b"%PDF-1.7\nresult")
+        else:
+            return subprocess.CompletedProcess(command, 0, stdout='{"findings": []}', stderr="")
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(conversion.subprocess, "run", run)
+    monkeypatch.setattr(conversion, "create_report", mock.Mock(side_effect=ValueError("invalid report")))
+    result = conversion.convert_docx(tmp_path, "paper.docx")
+    assert "conversion-warnings.txt" in result
+    assert "invalid report" in (tmp_path / "conversion-warnings.txt").read_text(encoding="utf-8")
+    assert "paper.json" not in result
+
+
+def test_accessibility_report_omits_embedded_image_data(tmp_path):
+    from docx import Document
+    from accessibility_report_docx import create_report
+
+    src = "data:image/png;base64," + "A" * 10000
+    output = tmp_path / "report.docx"
+    create_report({
+        "questions": [{"criterion": "1.1.1", "signal": "alt_descriptive",
+                       "src": src, "selector": "img#figure",
+                       "question": f"Review {src} for appropriate alt text."}],
+    }, output)
+    text = "\n".join(paragraph.text for paragraph in Document(output).paragraphs)
+    assert "img#figure" in text
+    assert "Review [embedded image data omitted] for appropriate alt text." in text
+    assert src not in text
 
 
 def test_pdf_conversion_does_not_overwrite_uploaded_pdf(tmp_path, monkeypatch):
@@ -764,7 +1146,7 @@ def test_upload_revisions_are_versioned_and_only_newest_is_current(monkeypatch, 
     monkeypatch.setattr(main, "OUT_DIR", tmp_path)
     monkeypatch.setattr(main, "retry_jotform_request", lambda method, url, **kwargs: SimpleNamespace(content=contents[url]))
 
-    def convert(folder, name, reserved_pdf_names, language):
+    def convert(folder, name, reserved_pdf_names, language, title):
         stem = Path(name).stem
         generated = [f"{stem}.html", f"{stem}.md", f"{stem}.pdf"]
         generated += write_accessibility_audit(folder, stem, 100, [])
@@ -887,7 +1269,7 @@ def test_legacy_pdf_with_same_stem_does_not_inherit_docx_outputs(monkeypatch, tm
     assert metadata["generated"] == []
     assert (folder / "v1" / "some_document-converted.pdf").read_bytes() == b"generated pdf"
     assert not (folder / "v2" / "some_document.html").exists()
-    convert.assert_not_called()
+    convert.assert_called_once_with(folder / "v1", "some_document.docx", set(), None, "My fancy dancy paper")
 
 
 def test_failed_conversion_reuses_incomplete_upload_version(monkeypatch, tmp_path):
@@ -915,7 +1297,7 @@ def test_failed_version_manifest_creation_does_not_block_retry(monkeypatch, tmp_
     assert main.save_submission(SUBMISSION)["originals"] == ["v1/some_document.docx"]
 
 
-def test_poll_replaces_old_outputs_and_clears_missing_summary(monkeypatch, tmp_path):
+def test_poll_replaces_old_outputs_and_reports_missing_summary(monkeypatch, tmp_path):
     submission = dict(SUBMISSION, answers=dict(SUBMISSION["answers"]), updated_at="2026-10-23 10:00:00")
     upload = dict(submission["answers"]["33"], answer=[UPLOAD])
     submission["answers"]["33"] = upload
@@ -923,7 +1305,7 @@ def test_poll_replaces_old_outputs_and_clears_missing_summary(monkeypatch, tmp_p
     monkeypatch.setattr(main, "fetch_submissions", lambda: [submission])
     monkeypatch.setattr(main, "retry_jotform_request", lambda method, url, **kwargs: SimpleNamespace(content=url.encode()))
 
-    def convert(folder, name, reserved_pdf_names, language):
+    def convert(folder, name, reserved_pdf_names, language, title):
         if name == "some_document.docx":
             (folder / "some_document.pdf").write_bytes(b"pdf")
             return ["some_document.pdf"] + write_accessibility_audit(folder, "some_document", 90, [])
@@ -947,12 +1329,63 @@ def test_poll_replaces_old_outputs_and_clears_missing_summary(monkeypatch, tmp_p
     main.poll()
 
     assert store.get(submission["id"]).jotform_modified == submission["updated_at"]
-    assert noco.update_record.call_args.args[1]["Accessibility summary"] is None
+    summary = noco.update_record.call_args.args[1]["Accessibility summary"]
+    assert "Accessibility report was not generated for v2/corrected.docx" in summary
+    assert "Score: 90" not in summary
     replacements = {call.args[1]: call.args[2] for call in noco.replace_attachments.call_args_list}
     assert replacements["Original File"] == [tmp_path / submission["id"] / "v2" / "corrected.docx"]
     assert all(not replacements[field] for field in ("Display HTML", "PDF", "Markdown", "Accessibility report"))
     assert "Score: 90" not in la.update_ticket_details.call_args.args[1]
+    assert "Accessibility report was not generated for v2/corrected.docx" in la.update_ticket_details.call_args.args[1]
     assert "- Original File" in la.update_ticket_details.call_args.args[1]
+
+
+def test_poll_documents_audit_failure_in_ticket_and_nocodb(monkeypatch, tmp_path, caplog):
+    submission = dict(SUBMISSION, updated_at="2026-10-23 10:00:00")
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main, "fetch_submissions", lambda: [submission])
+    monkeypatch.setattr(main, "retry_jotform_request", lambda *args, **kwargs: SimpleNamespace(content=b"docx"))
+
+    def convert(folder, name, reserved_pdf_names, language, title):
+        (folder / "conversion-warnings.txt").write_text(
+            "Accessibility audit failed: HTML larger than <limit>", encoding="utf-8"
+        )
+        return ["conversion-warnings.txt"]
+
+    monkeypatch.setattr(main, "convert_docx", convert)
+    monkeypatch.setattr(main, "send_accessibility_notification", mock.Mock())
+    store = SyncStateStore(str(tmp_path / "sync.sqlite3"))
+    noco, la = mock.Mock(), mock.Mock()
+    noco.find_by_submission_id.return_value = None
+    noco.create_record.return_value = "noco-1"
+    la.create_ticket.return_value = "ticket-1"
+    monkeypatch.setattr(main, "_sync_store", store)
+    monkeypatch.setattr(main, "_nocodb_client", noco)
+    monkeypatch.setattr(main, "_libanswers_client", la)
+
+    main.poll()
+
+    summary = noco.create_record.call_args.args[0]["Accessibility summary"]
+    ticket = la.create_ticket.call_args.args[3]
+    for text in (summary, ticket):
+        assert "Accessibility report was not generated" in text
+        assert "HTML larger than &lt;limit&gt;" in text
+        assert "manual review is required" in text
+    assert "Accessibility report was not generated" in caplog.text
+    main.send_accessibility_notification.assert_not_called()
+    assert store.get(submission["id"]).jotform_modified == submission["updated_at"]
+
+
+def test_invalid_audit_is_documented_without_using_its_summary(tmp_path):
+    generated = write_accessibility_audit(tmp_path, "document", 100, [])
+    (tmp_path / "document.json").write_text("invalid json", encoding="utf-8")
+    metadata = {"generated": generated, "originals": ["document.docx"]}
+    failures = main.accessibility_failures(tmp_path, metadata)
+    reports = main.accessibility_reports(tmp_path, metadata, failures)
+    summary = main.accessibility_summary(tmp_path, metadata, failures, reports)
+    assert not reports
+    assert "report was not generated or is invalid" in summary
+    assert "No automated accessibility issues" not in summary
 
 
 def test_libanswers_update_fails_when_path_unconfigured():
@@ -1331,6 +1764,56 @@ def test_nocodb_record_kept_and_ticket_retried_when_ticket_fails(monkeypatch, tm
     assert state.jotform_modified == "2026-10-23 10:00:00"
 
 
+def test_conversion_diagnostics_sync_preserves_staff_notes_and_deduplicates(monkeypatch):
+    noco = mock.Mock()
+    noco.get_record.return_value = {"fields": {"Errors": "Staff note"}}
+    monkeypatch.setattr(main, "_nocodb_client", noco)
+    diagnostic = "Conversion diagnostics (v1/conversion-warnings.txt):\n[WARNING] bad math"
+
+    main.sync_nocodb("1", "3", {"Title": "Paper"}, diagnostic)
+    errors = noco.update_record.call_args.args[1]["Errors"]
+    assert errors == f"Staff note\n\n{diagnostic}"
+
+    noco.get_record.return_value = {"fields": {"Errors": errors}}
+    main.sync_nocodb("1", "3", {"Title": "Paper"}, diagnostic)
+    assert "Errors" not in noco.update_record.call_args.args[1]
+
+    noco.get_record.return_value = {"fields": {}}
+    with pytest.raises(RuntimeError, match="Errors field"):
+        main.sync_nocodb("1", "3", {}, diagnostic)
+
+
+def test_poll_saves_and_syncs_pandoc_warnings_without_email(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    monkeypatch.setattr(main, "fetch_submissions", lambda: [SUBMISSION])
+    monkeypatch.setattr(main, "retry_jotform_request", lambda *args, **kwargs: SimpleNamespace(content=b"docx"))
+
+    def convert(folder, name, reserved_pdf_names, language, title):
+        (folder / "conversion-warnings.txt").write_text("[WARNING] bad math\n", encoding="utf-8")
+        return ["conversion-warnings.txt"]
+
+    monkeypatch.setattr(main, "convert_docx", convert)
+    send = mock.Mock()
+    monkeypatch.setattr(main, "send_accessibility_notification", send)
+    noco, la = mock.Mock(), mock.Mock()
+    noco.find_by_submission_id.return_value = None
+    noco.create_record.return_value = "noco-1"
+    la.create_ticket.return_value = "ticket-1"
+    store = SyncStateStore(str(tmp_path / "sync.sqlite3"))
+    monkeypatch.setattr(main, "_sync_store", store)
+    monkeypatch.setattr(main, "_nocodb_client", noco)
+    monkeypatch.setattr(main, "_libanswers_client", la)
+
+    main.poll()
+
+    path = tmp_path / SUBMISSION["id"] / "v1" / "conversion-warnings.txt"
+    assert path.read_text(encoding="utf-8") == "[WARNING] bad math\n"
+    assert "v1/conversion-warnings.txt" in noco.create_record.call_args.args[0]["Errors"]
+    assert "[WARNING] bad math" in noco.create_record.call_args.args[0]["Errors"]
+    assert store.get(SUBMISSION["id"]).jotform_modified == main.last_modified(SUBMISSION)
+    send.assert_not_called()
+
+
 def test_attachment_files_group_by_field(tmp_path):
     for n in ["a.docx", "a.pdf", "original.pdf", "a.html", "a.md",
               "a-accessibility-report.docx", "a_summary-report.html", "a.json"]:
@@ -1361,7 +1844,7 @@ def test_missing_generated_pdf_clears_existing_pdf_attachment(tmp_path):
 def test_poll_uploads_generated_pdf_to_pdf_field(monkeypatch, tmp_path):
     store, noco, _ = run_poll(monkeypatch, tmp_path, "T-1")
 
-    def convert(folder, name, reserved_pdf_names, language):
+    def convert(folder, name, reserved_pdf_names, language, title):
         (folder / "some_document.pdf").write_bytes(b"%PDF-1.7\ngenerated")
         return ["some_document.pdf"]
 
@@ -1517,6 +2000,15 @@ def test_automatic_notification_status_is_never_silently_cleared():
     client.session.request = mock.Mock(return_value=Response(422, text=body))
     with pytest.raises(PermanentHttpError):
         client.update_record("1", {"Status": "Auto responded to submitter"})
+    assert client.session.request.call_count == 1
+
+
+def test_conversion_errors_are_never_silently_cleared():
+    client = NocoDBClient("https://nocodb.example", "token", "base", "table", "v3")
+    body = '{"message":"Invalid value for column \\"Errors\\"","error":"INVALID_VALUE_FOR_FIELD"}'
+    client.session.request = mock.Mock(return_value=Response(422, text=body))
+    with pytest.raises(PermanentHttpError):
+        client.update_record("1", {"Errors": "Pandoc warning"})
     assert client.session.request.call_count == 1
 
 
@@ -1761,3 +2253,22 @@ def test_sanitize_html_keeps_academic_content_and_removes_active_content():
     for kept in ('<h1 id="t">', 'href="https://example.org"', 'href="#note"',
                  'src="data:image/png;base64,AAAA"', "<math", "<mi>x</mi>", 'colspan="2"'):
         assert kept in result
+
+
+def test_sanitize_html_preserves_static_svg_without_active_or_external_content():
+    raw = (
+        '<svg alt="Diagram" viewBox="0 0 10 10" style="width: 10px; height: 20px" onload="alert(1)">'
+        '<defs><clipPath id="clip"><path d="M0 0L10 10"/></clipPath></defs>'
+        '<g clip-path="url(#clip)"><image xlink:href="data:image/png;base64,AAAA"/>'
+        '<path fill="url(https://evil.example/x)" d="M1 1L2 2"/></g>'
+        '<image href="https://evil.example/x"/><foreignObject><iframe src="https://evil.example"/>'
+        '</foreignObject><script>alert(1)</script></svg>'
+    )
+    result = conversion.sanitize_html(raw)
+    assert '<svg' in result and '<clipPath id="clip">' in result
+    assert 'xlink:href="data:image/png;base64,AAAA"' in result
+    assert 'clip-path="url(#clip)"' in result
+    assert 'aria-label="Diagram"' in result and 'role="img"' in result
+    assert "width:10px;height:20px" in result
+    assert "evil.example" not in result and "onload" not in result
+    assert "foreignObject" not in result and "script" not in result

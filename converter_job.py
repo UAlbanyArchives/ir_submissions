@@ -17,7 +17,7 @@ from docx_validation import DocxLimits, InvalidDocument, validate_docx
 INPUT = Path(os.environ.get("JOB_INPUT_DIR", "/job/input"))
 OUTPUT = Path(os.environ.get("JOB_OUTPUT_DIR", "/job/output"))
 WORK = Path(os.environ.get("JOB_WORK_DIR", "/work"))
-MAX_OUTPUT_BYTES = int(os.environ.get("IR_MAX_OUTPUT_BYTES", 200 * 1024 * 1024))
+MAX_OUTPUT_BYTES = int(os.environ.get("IR_MAX_OUTPUT_BYTES", 300 * 1024 * 1024))
 MAX_OUTPUT_FILES = int(os.environ.get("IR_MAX_OUTPUT_FILES", 50))
 REJECTED, FAILED = 3, 1
 
@@ -40,7 +40,7 @@ def run():
     shutil.copyfile(INPUT / "source", WORK / name)
     created = convert_docx(
         WORK, name, {n.casefold() for n in spec.get("reserved_pdf_names", [])},
-        spec.get("language"),
+        spec.get("language"), spec.get("title"),
     )
     total = 0
     if len(created) > MAX_OUTPUT_FILES:
