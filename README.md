@@ -6,6 +6,57 @@ Every ~5 minutes it checks Jotform, writes submissions and uploaded files to
 sandboxed container, see below), and synchronizes the result to
 LibAnswers and NocoDB.
 
+## Proposed submission workflow
+
+This overview describes the intended process for repository staff and authors.
+NocoDB is the staff workspace for tracking a submission, LibAnswers is used for
+the related support ticket and communication.
+
+1. **Submit.** The author completes the Jotform and uploads their work. The
+   service saves the submission locally, creates a NocoDB record in the **Submission**
+   stage, and opens a LibAnswers ticket.
+2. **Check accessibility.** For a Word `.docx` file, the service creates HTML
+   and PDF versions and runs an automated accessibility check. Summary reports
+   are included in NocoDB and the LibAnswers ticket. If the check finds issues
+   that can be reliably identified, the author is emailed a report and a link
+   to revise the submission. A separate email requests a source `.docx` file if
+   a one is missing. Other accepted source file types are not currently converted
+   or checked automatically yet. During this stage, staff can enter an **Embago
+   Period** in NocoDB of 6 months, 1 year, or 2 years. The Embargo release date is
+   calculated after approval.
+3. **Revise and review.** The author can use the Jotform edit link to update
+   the submission. The service updates the existing record and ticket, keeps
+   uploaded file versions, and returns an edited record to **Submission** for
+   staff review. The ticket in LibAnswers updated for each updated submission.
+   Staff review the updated metadata, files, and accessibility results before
+   deciding whether to approve.
+4. **Approve and notify.** Staff set the NocoDB **Stage** to **Approved**.
+   When the service first observes approval, it sets a review date seven days
+   later if one has not already been entered. It emails the author the current
+   HTML and PDF files, conversion warnings, and a Jotform edit link to view the
+   original or submit a correction. The original file is not attached. The
+   author can review the conversions before the review date. The reply address
+   is currently a non-working No-Reply address, so staff need a separate process
+   for responses.
+5. **Observe review and embargo dates.** Staff can extend the author review
+   date in NocoDB before the document is published. For testing you can set the
+   Author Review Release date in NocoDB to a past date. Once the review date is
+   reached, the stage changes to **Embargoed** if an embargo is still in effect,
+   or to **Published** if not. A time-limited embargo starts from the approval
+   date. When the embargo date ends, the stage changes to **Published**. A permanent
+   embargo does not end automatically. Changes happen at or after noon Eastern on
+   the embargo or author release dates. After the review date and transition to
+   **Embargoed** or **Published**, the service deletes the Jotform submission
+   and closes the LibAnswers ticket.
+6. **Published** doesn't currently do anything, but it will build the access and
+   preservation packages according to a spec. A separate index service will index
+   published records in Blacklight for discovery and display.
+
+If an email or cleanup step fails, the service retries. Staff can extend the
+review date when a delayed email leaves the
+author too little time. See [Approval, author review, and embargoes](#approval-author-review-and-embargoes) and
+[Automatic accessibility response](#automatic-accessibility-response) for details and exceptions.
+
 ## Use
 1. Set the environment variables in an `.env` file. `.env.example` contains the
    supported names and safe placeholders.
@@ -154,18 +205,22 @@ status; this service does not itself deposit or publish the document.
 
 The NocoDB row and its attachments remain in the same table, and the local
 package stays in the submission directory. Approval sends the submitter the
-current NocoDB original, HTML, and PDF files for review. Once the email is
-accepted, the service deletes the Jotform submission and closes the LibAnswers
-ticket, verifying both operations. Missing attachments, email failures, or
-failed cleanup are logged and retried, without intentionally resending an
-unchanged accepted email. Changed email content is sent again. Release
-transitions are not delayed by notification or cleanup failures; staff should
-extend the review date if a delayed email warrants more time. SMTP acceptance
-does not guarantee delivery, and a crash before the sent checkpoint can cause
-a duplicate email. A Jotform edit detected before deletion requires staff
-review again. A submission whose Jotform processing or accessibility
-notification recording failed is excluded from workflow polling until that
-work succeeds, to avoid advancing an out-of-date record.
+current NocoDB HTML and PDF files, current conversion warnings, and a Jotform
+edit link to view the original or resubmit. The original is not attached but is
+available though Jotform. After the review release date has passed and the stage
+is `Embargoed` or `Published`, the service deletes the Jotform submission and
+closes the LibAnswers ticket, verifying both operations. Manually advancing the
+stage does not bypass the review date for Jotform cleanup. Missing attachments,
+email failures, or failed cleanup are logged and retried, without intentionally
+resending an unchanged accepted email. Changed email content is sent again. An
+approval notification failure prevents the transition out of `Approved`, but
+does not automatically extend the review date. Staff should extend it if a
+delayed email warrants more time. SMTP acceptance does not guarantee delivery,
+and a crash before the sent checkpoint can cause a duplicate email. A Jotform
+edit detected before deletion requires staff review again. A submission whose
+Jotform processing or accessibility notification recording failed is excluded
+from workflow polling until that work succeeds, to avoid advancing an out-of-date
+record.
 
 If approval reports a missing synchronization state, ticket reference, or
 timestamp, or a mismatched NocoDB record ID, check that the correct storage
@@ -173,7 +228,8 @@ directory and state database are mounted. Restore or reconcile the original
 database and ticket relationship before retrying; the service will not guess
 which ticket to close or delete a submission without a verified relationship.
 
-Attachments are downloaded from NocoDB, not local copies. Redirects are allowed
+The converted attachments are downloaded from NocoDB. Warnings are read from
+the current local conversion. Redirects are allowed
 only to the configured NocoDB origin and `https://process.archives.albany.edu`;
 NocoDB credentials are sent only to its own origin. Downloads are checked for
 HTTP errors and incomplete transfers. NocoDB, Jotform, email, and SQLite cannot
@@ -298,10 +354,12 @@ SMTP acceptance is not proof of delivery.
 Edit [`templates/accessibility_notification.html`](templates/accessibility_notification.html),
 [`templates/missing_source_notification.html`](templates/missing_source_notification.html),
 or [`templates/approval_notification.html`](templates/approval_notification.html)
-to change the emails. Available placeholders are `$submitter_name`, `$submission_id`,
-`$edit_url`, and `$accessibility_summary. Values are HTML-escaped in the HTML part, and
+to change the emails. Available placeholders include `$submitter_name`, `$submission_id`,
+`$edit_url`, `$accessibility_summary`, and (for approval) `$conversion_warnings`.
+Values are HTML-escaped in the HTML part, and
 newlines in values become `<br>`. The missing-source and accessibility bodies must retain
-`$edit_url`; the accessibility email must also retain `$accessibility_summary`. Docker
+`$edit_url`; the accessibility email must also retain `$accessibility_summary`, and
+the approval email must retain both `$edit_url` and `$conversion_warnings`. Docker
 Compose mounts the templates directory read-only into the container, so changes on the host
 are used for subsequent emails.
 

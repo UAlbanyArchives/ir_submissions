@@ -315,18 +315,27 @@ def test_approval_notification_includes_current_files_and_review_request(monkeyp
         "Staff File": [{"name": "private.txt", "content": b"private"}],
     }
 
-    main.send_approval_notification("99", {"Email": "author@example.com", "Author Name": "Author"}, attachments)
+    main.send_approval_notification(
+        "99", {"Email": "author@example.com", "Author Name": "Author"}, attachments,
+        "[WARNING] bad <math>\nline two",
+    )
 
     message = smtp.__enter__.return_value.send_message.call_args.args[0]
     assert message["To"] == "author@example.com"
     body = message.get_body(preferencelist=("plain",)).get_content()
     assert "approved" in body and "within 7 days" in body
     assert "HTML and PDF" in body
+    assert "The following warnings were noted during the conversion process:" in body
+    assert main.edit_submission_url("99") in body
+    assert "[WARNING] bad <math>" in body and "resubmit" in body
+    html_body = message.get_body(preferencelist=("html",)).get_content()
+    assert "The following warnings were noted during the conversion process:" in html_body
+    assert "[WARNING] bad &lt;math&gt;" in html_body
     sent = {part.get_filename(): part.get_payload(decode=True) for part in message.iter_attachments()}
-    assert sent == {"document.docx": b"original", "document.html": b"html", "document.pdf": b"pdf"}
+    assert sent == {"document.html": b"html", "document.pdf": b"pdf"}
 
 
-@pytest.mark.parametrize("missing", ["Original File", "Display HTML", "PDF"])
+@pytest.mark.parametrize("missing", ["Display HTML", "PDF"])
 def test_approval_notification_rejects_missing_attachments(monkeypatch, missing):
     smtp = mock.MagicMock()
     monkeypatch.setattr(main.smtplib, "SMTP", smtp)
@@ -337,7 +346,7 @@ def test_approval_notification_rejects_missing_attachments(monkeypatch, missing)
     }
     attachments[missing] = []
     with pytest.raises(RuntimeError, match="attachments are required"):
-        main.send_approval_notification("99", {"Email": "author@example.com"}, attachments)
+        main.send_approval_notification("99", {"Email": "author@example.com"}, attachments, "")
     smtp.assert_not_called()
 
 
@@ -351,7 +360,36 @@ def test_approval_notification_rejects_smtp_refusal(monkeypatch):
         "PDF": [{"name": "document.pdf", "content": b"pdf"}],
     }
     with pytest.raises(RuntimeError, match="refused"):
-        main.send_approval_notification("99", {"Email": "author@example.com"}, attachments)
+        main.send_approval_notification("99", {"Email": "author@example.com"}, attachments, "")
+
+
+def test_approval_without_warnings_or_original(monkeypatch):
+    smtp = mock.MagicMock()
+    smtp.__enter__.return_value.send_message.return_value = {}
+    monkeypatch.setattr(main.smtplib, "SMTP", lambda *args, **kwargs: smtp)
+    attachments = {
+        "Display HTML": [{"name": "document.html", "content": b"html"}],
+        "PDF": [{"name": "document.pdf", "content": b"pdf"}],
+    }
+    main.send_approval_notification("99", {"Email": "author@example.com"}, attachments, "")
+    message = smtp.__enter__.return_value.send_message.call_args.args[0]
+    for kind in ("plain", "html"):
+        body = message.get_body(preferencelist=(kind,)).get_content()
+        assert "The following warnings were noted during the conversion process:" not in body
+        assert "Conversion warnings:" not in body
+        assert "resubmit" not in body
+
+
+def test_approval_warnings_match_current_submission(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "OUT_DIR", tmp_path)
+    folder = tmp_path / "99"
+    (folder / "v1").mkdir(parents=True)
+    (folder / "v1" / "conversion-warnings.txt").write_text("bad math\n", encoding="utf-8")
+    metadata = {"updated_at": "version-1", "generated": ["v1/conversion-warnings.txt"]}
+    monkeypatch.setattr(main, "load_saved_metadata", lambda submission_id: metadata)
+    assert "bad math" in main.approval_conversion_warnings("99", "version-1")
+    with pytest.raises(RuntimeError, match="does not match"):
+        main.approval_conversion_warnings("99", "version-2")
 
 
 @pytest.mark.parametrize(

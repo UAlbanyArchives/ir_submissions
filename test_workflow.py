@@ -56,7 +56,10 @@ def flow(tmp_path, monkeypatch):
     store.save_relationship(SyncState("123", "ticket", "1", str(tmp_path), "2026-01-01", ""))
     libanswers = mock.Mock()
     send = mock.Mock()
-    instance = StageWorkflow(source, libanswers, store, "https://jotform.example", "token", send)
+    instance = StageWorkflow(
+        source, libanswers, store, "https://jotform.example", "token", send,
+        lambda submission_id, version: "",
+    )
     jotform = {"status": "ACTIVE", "updated_at": "2026-01-01"}
     monkeypatch.setattr(instance, "_jotform", lambda submission_id: dict(jotform))
     monkeypatch.setattr(instance, "_download", lambda item: item["url"].encode())
@@ -85,8 +88,9 @@ def test_initial_approval_dates_and_single_table_side_effects(flow, period, expe
     assert fields["Embargo Release"] == expected
     assert fields["Stage"] == "Approved"
     assert flow.send_approval.call_count == 1
-    assert flow.send_approval.call_args.args[2]["Original File"][0]["content"] == b"/original"
-    flow.libanswers.close_ticket.assert_called_once_with("ticket")
+    assert "Original File" not in flow.send_approval.call_args.args[2]
+    flow.libanswers.close_ticket.assert_not_called()
+    assert not flow.store.has_step("nocodb:1", "2026-01-01", "jotform_deleted")
     assert flow.poll(now=moment(2024, 2, 1)) == 0
     assert flow.send_approval.call_count == 1
     assert len(flow.source.updates) == 1
@@ -110,8 +114,11 @@ def test_review_extension_and_noon_transition_survive_polling(flow):
     assert flow.poll(now=moment(2024, 3, 15, 11, 59)) == 0
     assert fields["Stage"] == "Approved"
     assert fields["Author Review Release"] == "2024-03-15"
+    assert not flow.store.has_step("nocodb:1", "2026-01-01", "jotform_deleted")
     assert flow.poll(now=moment(2024, 3, 15)) == 0
     assert fields["Stage"] == "Published"
+    assert flow.store.has_step("nocodb:1", "2026-01-01", "jotform_deleted")
+    flow.libanswers.close_ticket.assert_called_once_with("ticket")
     updates = list(flow.source.updates)
     assert flow.poll(now=moment(2024, 3, 16)) == 0
     assert flow.source.updates == updates
@@ -126,10 +133,53 @@ def test_embargo_transitions_use_local_noon_across_dst(flow):
     assert fields["Stage"] == "Approved"
     assert flow.poll(now=moment(2024, 8, 10)) == 0
     assert fields["Stage"] == "Embargoed"
+    assert flow.store.has_step("nocodb:1", "2026-01-01", "jotform_deleted")
     assert flow.poll(now=moment(2025, 2, 3, 11, 59)) == 0
     assert fields["Stage"] == "Embargoed"
     assert flow.poll(now=moment(2025, 2, 3)) == 0
     assert fields["Stage"] == "Published"
+
+
+def test_manually_advanced_stage_keeps_jotform_until_review_date(flow):
+    assert flow.poll(now=moment(2024, 1, 1)) == 0
+    flow.source.row["fields"]["Stage"] = "Published"
+    assert flow.poll(now=moment(2024, 1, 7)) == 0
+    assert not flow.store.has_step("nocodb:1", "2026-01-01", "jotform_deleted")
+    assert flow.poll(now=moment(2024, 1, 8)) == 0
+    assert flow.store.has_step("nocodb:1", "2026-01-01", "jotform_deleted")
+
+
+def test_jotform_edit_during_review_prevents_cleanup(flow, monkeypatch):
+    assert flow.poll(now=moment(2024, 1, 1)) == 0
+    monkeypatch.setattr(flow, "_jotform", lambda submission_id: {
+        "status": "ACTIVE", "updated_at": "2026-01-02",
+    })
+    assert flow.poll(now=moment(2024, 1, 8)) == 1
+    assert flow.source.row["fields"]["Stage"] == "Approved"
+    assert not flow.store.has_step("nocodb:1", "2026-01-01", "jotform_deleted")
+    flow.libanswers.close_ticket.assert_not_called()
+
+
+def test_changed_warnings_are_sent_again_during_review(flow):
+    warnings = mock.Mock(return_value="first warning")
+    flow.conversion_warnings = warnings
+    assert flow.poll(now=moment(2024, 1, 1)) == 0
+    warnings.return_value = "new warning"
+    assert flow.poll(now=moment(2024, 1, 2)) == 0
+    assert flow.send_approval.call_count == 2
+    assert flow.send_approval.call_args.args[3] == "new warning"
+
+
+def test_failed_delete_is_retried_after_review_without_resending(flow, monkeypatch):
+    delete = flow._jotform_request
+    assert flow.poll(now=moment(2024, 1, 1)) == 0
+    monkeypatch.setattr(flow, "_jotform_request", mock.Mock(side_effect=RuntimeError("unavailable")))
+    assert flow.poll(now=moment(2024, 1, 8)) == 1
+    assert not flow.store.has_step("nocodb:1", "2026-01-01", "jotform_deleted")
+    monkeypatch.setattr(flow, "_jotform_request", delete)
+    assert flow.poll(now=moment(2024, 1, 9)) == 0
+    assert flow.send_approval.call_count == 1
+    flow.libanswers.close_ticket.assert_called_once_with("ticket")
 
 
 def test_expired_embargo_publishes_directly_after_extended_review(flow):
@@ -207,45 +257,42 @@ def test_invalid_release_date_does_not_publish(flow, value):
     assert fields["Stage"] == "Embargoed"
 
 
-def test_email_failure_does_not_stop_due_transition_and_is_retried(flow):
-    flow.send_approval.side_effect = [RuntimeError("SMTP unavailable"), None]
+def test_email_failure_delays_due_transition_and_is_retried(flow):
+    flow.send_approval.side_effect = [RuntimeError("SMTP unavailable"), RuntimeError("SMTP unavailable"), None]
     assert flow.poll(now=moment(2024, 1, 1)) == 1
-    assert flow.poll(now=moment(2024, 1, 8)) == 0
+    assert flow.poll(now=moment(2024, 1, 8)) == 1
+    assert flow.source.row["fields"]["Stage"] == "Approved"
+    assert flow.poll(now=moment(2024, 1, 9)) == 0
     assert flow.source.row["fields"]["Stage"] == "Published"
-    assert flow.send_approval.call_count == 2
+    assert flow.send_approval.call_count == 3
     flow.libanswers.close_ticket.assert_called_once()
 
 
 def test_ticket_failure_retries_without_resending_email(flow):
     flow.libanswers.close_ticket.side_effect = [RuntimeError("unavailable"), None]
-    assert flow.poll(now=moment(2024, 1, 1)) == 1
-    assert flow.poll(now=moment(2024, 1, 2)) == 0
+    assert flow.poll(now=moment(2024, 1, 1)) == 0
+    assert flow.poll(now=moment(2024, 1, 8)) == 1
+    assert flow.poll(now=moment(2024, 1, 9)) == 0
     assert flow.send_approval.call_count == 1
     assert flow.libanswers.close_ticket.call_count == 2
 
 
 def test_changed_approval_attachment_is_emailed_again_before_deleting(flow, monkeypatch):
-    original = flow._jotform_request
-    monkeypatch.setattr(flow, "_jotform_request", mock.Mock(side_effect=RuntimeError("unavailable")))
-    assert flow.poll(now=moment(2024, 1, 1)) == 1
+    assert flow.poll(now=moment(2024, 1, 1)) == 0
     flow.source.row["fields"]["PDF"][0]["url"] = "/new-pdf"
-    monkeypatch.setattr(flow, "_jotform_request", original)
     assert flow.poll(now=moment(2024, 1, 2)) == 0
     assert flow.send_approval.call_count == 2
     assert flow.send_approval.call_args.args[2]["PDF"][0]["content"] == b"/new-pdf"
 
 
 def test_reapproval_after_jotform_edit_sends_new_approval_email(flow, monkeypatch):
-    original = flow._jotform_request
-    monkeypatch.setattr(flow, "_jotform_request", mock.Mock(side_effect=RuntimeError("unavailable")))
-    assert flow.poll(now=moment(2024, 1, 1)) == 1
+    assert flow.poll(now=moment(2024, 1, 1)) == 0
     state = flow.store.get("123")
     state.jotform_modified = "2026-01-02"
     flow.store.save_relationship(state)
     monkeypatch.setattr(flow, "_jotform", lambda submission_id: {
         "status": "ACTIVE", "updated_at": "2026-01-02",
     })
-    monkeypatch.setattr(flow, "_jotform_request", original)
     assert flow.poll(now=moment(2024, 1, 2)) == 0
     assert flow.send_approval.call_count == 2
     assert flow.source.row["fields"]["Author Review Release"] == "2024-01-08"

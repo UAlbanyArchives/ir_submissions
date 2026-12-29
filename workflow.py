@@ -57,13 +57,14 @@ def released(value, field, now):
 
 
 class StageWorkflow:
-    def __init__(self, source, libanswers, store, jotform_url, jotform_key, send_approval):
+    def __init__(self, source, libanswers, store, jotform_url, jotform_key, send_approval, conversion_warnings):
         self.source = source
         self.libanswers = libanswers
         self.store = store
         self.jotform_url = jotform_url.rstrip("/")
         self.jotform_key = jotform_key
         self.send_approval = send_approval
+        self.conversion_warnings = conversion_warnings
 
     def _download(self, attachment):
         if not isinstance(attachment, dict):
@@ -139,7 +140,7 @@ class StageWorkflow:
 
     def _attachments(self, fields):
         result = {}
-        for name in ("Original File", "Display HTML", "PDF"):
+        for name in ("Display HTML", "PDF"):
             items = fields.get(name)
             if not isinstance(items, list):
                 raise RuntimeError(f"Missing or invalid NocoDB attachment field {name}")
@@ -222,7 +223,7 @@ class StageWorkflow:
                 "nocodb_stage_changed", {"record_id": record_id, "from": stage, "to": target}
             ))
 
-    def _finish_approval(self, record_id, fields):
+    def _finish_approval(self, record_id, fields, now):
         key = f"nocodb:{record_id}"
         if not self.store.has_step(key, APPROVAL_STEP, "dates_initialized"):
             return
@@ -253,14 +254,15 @@ class StageWorkflow:
                 if modified != state.jotform_modified:
                     raise RuntimeError("Jotform submission changed after approval")
                 attachments = self._attachments(fields)
-                digest = self._email_digest(fields, attachments)
+                warnings = self.conversion_warnings(submission_id, version)
+                digest = self._email_digest(fields, attachments, warnings)
                 emails = [
                     item for item in self.store.events(key)
                     if item["event_type"] == "approval_email_smtp_accepted"
                     and item["details"].get("modified") == version
                 ]
                 if not emails or emails[-1]["details"].get("content_sha256") != digest:
-                    self.send_approval(submission_id, fields, attachments)
+                    self.send_approval(submission_id, fields, attachments, warnings)
                     details = {"delivery_confirmed": False, "modified": version,
                                "content_sha256": digest}
                     self.store.mark_step(key, version, "email_sent", [event(
@@ -273,7 +275,11 @@ class StageWorkflow:
                 current = self.source.get_record(record_id)["fields"]
                 if current.get("Stage") not in ("Approved", "Embargoed", "Published"):
                     raise RuntimeError("Approval changed before Jotform deletion")
-                if self._email_digest(current, self._attachments(current)) != digest:
+                if (current.get("Stage") == "Approved"
+                        or not released(current.get("Author Review Release"), "Author Review Release", now)):
+                    return
+                current_warnings = self.conversion_warnings(submission_id, version)
+                if self._email_digest(current, self._attachments(current), current_warnings) != digest:
                     raise RuntimeError("Approval email content changed before Jotform deletion")
                 submission = self._jotform(submission_id)
                 if (submission.get("status") != "DELETED"
@@ -281,6 +287,10 @@ class StageWorkflow:
                         != state.jotform_modified):
                     raise RuntimeError("Jotform submission changed before deletion")
                 if submission.get("status") != "DELETED":
+                    current = self.source.get_record(record_id)["fields"]
+                    if (current.get("Stage") not in ("Embargoed", "Published")
+                            or not released(current.get("Author Review Release"), "Author Review Release", now)):
+                        raise RuntimeError("Author review is not complete before Jotform deletion")
                     result = self._jotform_request("DELETE", submission_id).json()
                     if not isinstance(result, dict) or result.get("responseCode") != 200:
                         raise RuntimeError("Jotform deletion was not confirmed")
@@ -297,12 +307,12 @@ class StageWorkflow:
         ))
 
     @staticmethod
-    def _email_digest(fields, attachments):
+    def _email_digest(fields, attachments, warnings):
         contents = {
             name: [(item["name"], hashlib.sha256(item["content"]).hexdigest()) for item in files]
             for name, files in attachments.items()
         }
-        data = [fields.get("Email"), fields.get("Author Name"), contents]
+        data = [fields.get("Email"), fields.get("Author Name"), contents, warnings]
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
     def poll(self, excluded_ids=(), now=None):
@@ -325,10 +335,14 @@ class StageWorkflow:
                 if fields.get("Stage") == "Approved":
                     self._initialize(record_id, fields, now)
                     fields = self.source.get_record(record_id)["fields"]
+                self._finish_approval(record_id, fields, now)
+                fields = self.source.get_record(record_id)["fields"]
+                previous_stage = fields.get("Stage")
                 self._transition(record_id, fields, now)
                 fields = self.source.get_record(record_id)["fields"]
-                if fields.get("Stage") in ("Approved", "Embargoed", "Published"):
-                    self._finish_approval(record_id, fields)
+                if (previous_stage == "Approved"
+                        and fields.get("Stage") in ("Embargoed", "Published")):
+                    self._finish_approval(record_id, fields, now)
                 self.store.record_recovery(submission_id, "approval_workflow_recovered")
             except Exception as exc:
                 failed += 1

@@ -325,30 +325,38 @@ def send_accessibility_notification(submission_id, fields, reports, missing_sour
         smtp.send_message(msg)
 
 
-def send_approval_notification(submission_id, fields, attachments):
+def send_approval_notification(submission_id, fields, attachments, warnings):
     recipient = str(fields.get("Email") or "").strip()
     if not recipient:
         raise ValueError("Cannot send approval notification: submitter email is missing")
-    originals = attachments.get("Original File") or []
     html_files = [file for file in attachments.get("Display HTML", [])
                   if Path(file["name"]).suffix.lower() in {".html", ".htm"}]
     pdf_files = [file for file in attachments.get("PDF", [])
                  if Path(file["name"]).suffix.lower() == ".pdf"]
-    if not originals or not html_files or not pdf_files:
-        raise RuntimeError("Cannot send approval notification: original, HTML, and PDF attachments are required")
+    if not html_files or not pdf_files:
+        raise RuntimeError("Cannot send approval notification: HTML and PDF attachments are required")
 
     template_path = Path(__file__).parent / "templates" / "approval_notification.html"
+    warning_text = ""
+    if warnings:
+        warning_text = (
+            "The following warnings were noted during the conversion process:\n\n" + warnings
+            + "\n\nIf you notice issues with the math conversion, you may resubmit "
+              "a corrected document using the edit link."
+        )
     values = {"submitter_name": fields.get("Author Name") or "submitter",
-              "submission_id": submission_id}
+              "submission_id": submission_id,
+              "edit_url": edit_submission_url(submission_id),
+              "conversion_warnings": warning_text}
     subject, body, html_body = render_notification_email(
-        template_path, values, required_placeholders=(),
+        template_path, values, required_placeholders=("edit_url", "conversion_warnings"),
     )
     msg = EmailMessage()
     msg["From"] = MAIL_FROM
     msg["To"] = recipient
     msg["Subject"] = subject
     set_message_body(msg, body, html_body)
-    for file in originals + html_files + pdf_files:
+    for file in html_files + pdf_files:
         content_type = mimetypes.guess_type(file["name"])[0] or "application/octet-stream"
         maintype, subtype = content_type.split("/", 1)
         msg.add_attachment(file["content"], maintype=maintype, subtype=subtype, filename=file["name"])
@@ -826,6 +834,13 @@ def conversion_diagnostics(folder, metadata):
     return "\n\n".join(parts)
 
 
+def approval_conversion_warnings(submission_id, modified):
+    metadata = load_saved_metadata(submission_id)
+    if not isinstance(metadata, dict) or last_modified(metadata) != modified:
+        raise RuntimeError("Current conversion metadata is missing or does not match the approved submission")
+    return conversion_diagnostics(OUT_DIR / submission_id, metadata)
+
+
 def file_hashes(folder, names):
     return {
         name: hashlib.sha256((folder / name).read_bytes()).hexdigest()
@@ -1098,7 +1113,7 @@ def _poll():
 
     workflow = StageWorkflow(
         _nocodb_client, _libanswers_client, _sync_store,
-        API_URL, API_KEY, send_approval_notification,
+        API_URL, API_KEY, send_approval_notification, approval_conversion_warnings,
     )
     try:
         counts["failed"] += workflow.poll(excluded_ids=pending_failures)
