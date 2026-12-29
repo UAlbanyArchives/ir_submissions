@@ -347,7 +347,9 @@ class NocoDBClient:
                 if (
                     not (column in fields and fields[column] is not None)
                     or column in {"Stage", "Embargo Period", "Errors"}
-                    or (column == "Status" and fields[column] == "Auto responded to submitter")
+                    or (column == "Status" and fields[column] in (
+                        "Auto responded to submitter", "Review complete",
+                    ))
                 ):
                     raise
                 log.warning(

@@ -24,6 +24,7 @@ SUBMISSION_STAGE = "1-Submission"
 APPROVED_STAGE = "2-Approved"
 EMBARGOED_STAGE = "3-Embargoed"
 PUBLISHED_STAGE = "4-Published"
+REVIEW_COMPLETE_STATUS = "Review complete"
 
 
 def release_date(value, field):
@@ -338,6 +339,15 @@ class StageWorkflow:
                 continue
             try:
                 fields = self.source.get_record(record_id)["fields"]
+                if fields.get("Stage") not in (APPROVED_STAGE, EMBARGOED_STAGE, PUBLISHED_STAGE):
+                    continue
+                if fields.get("Status") != REVIEW_COMPLETE_STATUS:
+                    self.source.update_record(record_id, {"Status": REVIEW_COMPLETE_STATUS})
+                    fields = self.source.get_record(record_id)["fields"]
+                    if fields.get("Stage") not in (APPROVED_STAGE, EMBARGOED_STAGE, PUBLISHED_STAGE):
+                        continue
+                    if fields.get("Status") != REVIEW_COMPLETE_STATUS:
+                        raise RuntimeError("NocoDB did not confirm review complete status")
                 if fields.get("Stage") == APPROVED_STAGE:
                     self._initialize(record_id, fields, now)
                     fields = self.source.get_record(record_id)["fields"]

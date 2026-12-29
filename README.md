@@ -174,6 +174,7 @@ v3 API. Configure these NocoDB fields:
 | Field | Type and values |
 |---|---|
 | Stage | Single select: `1-Submission`, `2-Approved`, `3-Embargoed`, `4-Published` |
+| Status | Single select including `Inital submission`, `Updated Submission`, `Auto responded to submitter`, `Review complete`, etc. |
 | Embargo Period | Single select: `6 months`, `1 year`, `2 years`, `permanent`; empty means no embargo |
 | Author Review Release | Date |
 | Embargo Release | Date |
@@ -186,6 +187,10 @@ review release with approval date plus seven days, and an empty embargo release
 with approval date plus the selected calendar period. Month-end dates are
 clamped to the last day of the destination month. No embargo or a permanent
 embargo has no automatically calculated embargo release.
+
+For records in `2-Approved`, `3-Embargoed`, or `4-Published`, polling sets
+`Status` to `Review complete` and restores it if changed. A subsequent Jotform
+edit returns the record to `1-Submission` with an appropriate submission status.
 
 Existing dates are preserved, including staff extensions. Initialization is
 checkpointed only once per NocoDB record, even if staff later return it to

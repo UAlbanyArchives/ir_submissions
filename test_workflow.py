@@ -44,7 +44,7 @@ class FakeNoco:
 @pytest.fixture
 def flow(tmp_path, monkeypatch):
     fields = {
-        "Submission ID": "123", "Stage": "2-Approved", "Embargo Period": None,
+        "Submission ID": "123", "Stage": "2-Approved", "Status": "Review complete", "Embargo Period": None,
         "Author Review Release": None, "Embargo Release": None,
         "Email": "author@example.com", "Author Name": "Author",
         "Original File": [{"title": "a.docx", "url": "/original"}],
@@ -129,9 +129,41 @@ def test_review_extension_and_noon_transition_survive_polling(flow):
 
 def test_submission_stage_does_not_start_approval(flow):
     flow.source.row["fields"]["Stage"] = "1-Submission"
+    flow.source.row["fields"]["Status"] = "Updated submission"
     assert flow.poll(now=moment(2024, 1, 1)) == 0
     assert not flow.source.updates
+    assert flow.source.row["fields"]["Status"] == "Updated submission"
     flow.send_approval.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["2-Approved", "3-Embargoed", "4-Published"])
+@pytest.mark.parametrize("status", [None, "Updated submission"])
+def test_post_approval_stages_reconcile_review_complete_status(flow, stage, status):
+    fields = flow.source.row["fields"]
+    fields.update({
+        "Stage": stage, "Status": status, "Embargo Period": "permanent",
+        "Author Review Release": "2024-02-01",
+    })
+    assert flow.poll(now=moment(2024, 1, 1)) == 0
+    assert fields["Status"] == "Review complete"
+    assert flow.source.updates == [{"Status": "Review complete"}]
+    assert flow.poll(now=moment(2024, 1, 2)) == 0
+    assert flow.source.updates == [{"Status": "Review complete"}]
+
+
+def test_unconfirmed_review_complete_status_is_retried(flow, monkeypatch, caplog):
+    fields = flow.source.row["fields"]
+    fields["Status"] = "Updated submission"
+    fields["Author Review Release"] = "2024-02-01"
+    original = flow.source.update_record
+    monkeypatch.setattr(flow.source, "update_record", lambda record_id, updates: None)
+    assert flow.poll(now=moment(2024, 1, 1)) == 1
+    assert "NocoDB did not confirm review complete status" in caplog.text
+    assert fields["Status"] == "Updated submission"
+    flow.send_approval.assert_not_called()
+    monkeypatch.setattr(flow.source, "update_record", original)
+    assert flow.poll(now=moment(2024, 1, 2)) == 0
+    assert fields["Status"] == "Review complete"
 
 
 def test_embargo_transitions_use_local_noon_across_dst(flow):
@@ -419,6 +451,16 @@ def test_workflow_select_values_are_never_silently_cleared(field):
     client.session.request = mock.Mock(return_value=response)
     with pytest.raises(PermanentHttpError):
         client.update_record("1", {field: "invalid"})
+    assert client.session.request.call_count == 1
+
+
+def test_review_complete_status_is_never_silently_cleared():
+    client = NocoDBClient("https://nocodb.example", "token", "base", "table")
+    body = ('{"message":"Invalid option(s) provided for column \\"Status\\"", '
+            '"error":"INVALID_VALUE_FOR_FIELD"}')
+    client.session.request = mock.Mock(return_value=mock.Mock(status_code=422, text=body))
+    with pytest.raises(PermanentHttpError):
+        client.update_record("1", {"Status": "Review complete"})
     assert client.session.request.call_count == 1
 
 
